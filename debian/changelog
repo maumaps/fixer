@@ -1,3 +1,10 @@
+fixer (0.255.0-1) unstable; urgency=medium
+
+  * Limit perf cleanup to collector scratch and add a perf-only GC
+    command.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Fri, 27 Nov 2026 22:40:54 +0400
+
 fixer (0.254.0-1) unstable; urgency=medium
 
   * Bound the perf capture directory. Every popular-binary profile wrote a

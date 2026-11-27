@@ -90,8 +90,11 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         skip_sync: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "perf_only")]
         include_sources: bool,
+        /// Reclaim only raw collector perf captures.
+        #[arg(long)]
+        perf_only: bool,
         #[arg(long)]
         retention_days: Option<u64>,
     },
@@ -565,12 +568,14 @@ fn main() -> Result<()> {
             dry_run,
             skip_sync,
             include_sources,
+            perf_only,
             retention_days,
         } => {
             let outcome = app.gc(GcOptions {
                 dry_run,
                 skip_sync,
                 include_sources,
+                perf_only,
                 retention_days,
                 ..GcOptions::default()
             })?;

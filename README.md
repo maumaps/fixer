@@ -134,6 +134,12 @@ oldest remaining ones until the directory is under `perf_max_bytes` (default
 5 GiB). Captures referenced by a running or unpublished-ready proposal, and
 files still being written, are never removed.
 
+Use `fixer gc --perf-only --dry-run` to preview pruning raw collector
+captures, then run `fixer gc --perf-only` to apply it. Fixer uploads structured
+findings derived from the captures and keeps the raw `perf record` files as
+local scratch. Perf pruning leaves files used by live work and unknown files
+in the capture directory alone.
+
 To run the server locally:
 
 ```bash

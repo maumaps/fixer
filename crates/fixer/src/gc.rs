@@ -1,10 +1,13 @@
 use crate::config::FixerConfig;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Default)]
@@ -88,7 +91,7 @@ pub fn collect_gc_candidates(config: &FixerConfig, options: &GcOptions) -> Resul
             .collect::<BTreeSet<_>>(),
     )?);
 
-    if options.include_sources {
+    if options.include_sources && !options.perf_only {
         entries.extend(collect_source_candidates(
             &config.service.state_dir.join("sources"),
             retention_days,
@@ -105,9 +108,15 @@ pub fn apply_gc_candidates(candidates: &mut [GcEntry], dry_run: bool) -> Result<
         if dry_run {
             continue;
         }
-        remove_gc_path(&candidate.path).with_context(|| {
-            format!("failed to remove gc candidate {}", candidate.path.display())
-        })?;
+        let removed = if candidate.kind == GcEntryKind::PerfSample {
+            remove_perf_scratch(candidate)
+        } else {
+            remove_gc_path(&candidate.path).map(|()| true)
+        }
+        .with_context(|| format!("failed to remove gc candidate {}", candidate.path.display()))?;
+        if !removed {
+            continue;
+        }
         candidate.removed = true;
         reclaimed = reclaimed.saturating_add(candidate.bytes);
     }
@@ -213,6 +222,29 @@ fn collect_aged_directory_candidates(
     Ok(candidates)
 }
 
+/// Raw `perf record` outputs are local collector scratch. Federation uploads
+/// the structured findings derived from them. Require the collector's filename
+/// and perf header (or an empty failed capture) before reclaiming a file.
+fn is_perf_scratch(path: &Path, bytes: u64) -> bool {
+    static CAPTURE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(\.[0-9]{3,9})?\+00-00-[A-Za-z0-9-]*\.data$").unwrap()
+    });
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !CAPTURE_NAME.is_match(name) {
+        return false;
+    }
+    if bytes == 0 {
+        return true;
+    }
+    let mut magic = [0; 8];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && matches!(&magic, b"PERFILE2" | b"2ELIFREP")
+}
+
 /// Perf captures are write-once and large. Remove the ones past the retention
 /// window, then the oldest remaining ones until the directory fits `max_bytes`.
 /// Files that live work references, and files young enough to still be written
@@ -257,6 +289,9 @@ fn collect_perf_candidates(
         } else {
             continue;
         };
+        if !is_perf_scratch(&path, bytes) {
+            continue;
+        }
         total = total.saturating_sub(bytes);
         candidates.push(GcEntry {
             path,
@@ -338,6 +373,28 @@ fn path_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+fn remove_perf_scratch(candidate: &GcEntry) -> Result<bool> {
+    let path = &candidate.path;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let grace = Utc::now() - ChronoDuration::seconds(PERF_IN_PROGRESS_GRACE_SECONDS);
+    if !metadata.is_file()
+        || metadata.len() != candidate.bytes
+        || DateTime::<Utc>::from(metadata.modified()?) >= grace
+        || !is_perf_scratch(path, metadata.len())
+    {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn remove_gc_path(path: &Path) -> Result<()> {
     let metadata =
         fs::symlink_metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
@@ -392,7 +449,7 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         fs::create_dir_all(dir.path().join("proposals/7-b")).unwrap();
         fs::create_dir_all(dir.path().join("perf")).unwrap();
-        perf_file(&dir.path().join("perf"), "sample.data", 16, 30);
+        perf_file(&dir.path().join("perf"), "sample", 16, 30);
 
         let mut candidates = collect_gc_candidates(
             &config,
@@ -407,7 +464,12 @@ mod tests {
 
         assert_eq!(reclaimed, 0);
         assert!(dir.path().join("proposals/7-a").exists());
-        assert!(dir.path().join("perf/sample.data").exists());
+        assert!(
+            dir.path()
+                .join("perf")
+                .join(capture_name("sample"))
+                .exists()
+        );
         assert!(candidates.iter().any(|entry| entry.bytes > 0));
     }
 
@@ -475,9 +537,15 @@ mod tests {
         assert!(candidates.iter().any(|entry| entry.path == orphan_bundle));
     }
 
+    fn capture_name(name: &str) -> String {
+        format!("2026-01-02T03-04-05.123456789+00-00-{name}.data")
+    }
+
     fn perf_file(dir: &Path, name: &str, bytes: usize, age_days: u64) -> PathBuf {
-        let path = dir.join(name);
-        fs::write(&path, vec![0_u8; bytes]).unwrap();
+        let path = dir.join(capture_name(name));
+        let mut data = vec![0_u8; bytes];
+        data[..8].copy_from_slice(b"PERFILE2");
+        fs::write(&path, data).unwrap();
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(age_days * 24 * 60 * 60))
             .unwrap();
@@ -501,15 +569,15 @@ mod tests {
     #[test]
     fn perf_gc_ages_out_old_captures_only() {
         let dir = tempdir().unwrap();
-        perf_file(dir.path(), "old.data", 10, 30);
-        perf_file(dir.path(), "recent.data", 10, 1);
+        perf_file(dir.path(), "old", 10, 30);
+        perf_file(dir.path(), "recent", 10, 1);
 
         let candidates =
             collect_perf_candidates(dir.path(), 7, u64::MAX, &BTreeSet::new()).unwrap();
 
         assert_eq!(
             removed_names(&candidates),
-            BTreeSet::from(["old.data".to_string()])
+            BTreeSet::from([capture_name("old")])
         );
         assert!(
             candidates
@@ -521,30 +589,30 @@ mod tests {
     #[test]
     fn perf_gc_size_cap_removes_oldest_first() {
         let dir = tempdir().unwrap();
-        perf_file(dir.path(), "a-oldest.data", 100, 3);
-        perf_file(dir.path(), "b-middle.data", 100, 2);
-        perf_file(dir.path(), "c-newest.data", 100, 1);
+        perf_file(dir.path(), "a-oldest", 100, 3);
+        perf_file(dir.path(), "b-middle", 100, 2);
+        perf_file(dir.path(), "c-newest", 100, 1);
 
         let candidates = collect_perf_candidates(dir.path(), 7, 150, &BTreeSet::new()).unwrap();
 
         assert_eq!(
             removed_names(&candidates),
-            BTreeSet::from(["a-oldest.data".to_string(), "b-middle.data".to_string()])
+            BTreeSet::from([capture_name("a-oldest"), capture_name("b-middle")])
         );
     }
 
     #[test]
     fn perf_gc_keeps_referenced_captures_even_when_old_or_over_cap() {
         let dir = tempdir().unwrap();
-        let referenced = perf_file(dir.path(), "referenced.data", 100, 30);
-        perf_file(dir.path(), "stale.data", 100, 30);
+        let referenced = perf_file(dir.path(), "referenced", 100, 30);
+        perf_file(dir.path(), "stale", 100, 30);
         let protected = BTreeSet::from([referenced.clone()]);
 
         let candidates = collect_perf_candidates(dir.path(), 7, 10, &protected).unwrap();
 
         assert_eq!(
             removed_names(&candidates),
-            BTreeSet::from(["stale.data".to_string()])
+            BTreeSet::from([capture_name("stale")])
         );
     }
 
@@ -552,11 +620,55 @@ mod tests {
     fn perf_gc_never_removes_a_capture_still_being_written() {
         let dir = tempdir().unwrap();
         // Written just now: even with retention 0 and a zero cap it must stay.
-        fs::write(dir.path().join("writing.data"), vec![0_u8; 100]).unwrap();
+        perf_file(dir.path(), "writing", 100, 0);
 
         let candidates = collect_perf_candidates(dir.path(), 0, 0, &BTreeSet::new()).unwrap();
 
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn perf_gc_keeps_unknown_files_and_accepts_empty_failed_captures() {
+        let dir = tempdir().unwrap();
+        let wrong_name = dir.path().join("manual.data");
+        let wrong_format = dir.path().join(capture_name("other"));
+        let failed_capture = dir.path().join(capture_name("failed"));
+        fs::write(&wrong_name, b"PERFILE2").unwrap();
+        fs::write(&wrong_format, b"unknown payload").unwrap();
+        fs::write(&failed_capture, b"").unwrap();
+        for path in [&wrong_name, &wrong_format, &failed_capture] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+                .unwrap();
+        }
+
+        let mut candidates = collect_perf_candidates(dir.path(), 0, 0, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            removed_names(&candidates),
+            BTreeSet::from([capture_name("failed")])
+        );
+        apply_gc_candidates(&mut candidates, false).unwrap();
+        assert!(wrong_name.exists());
+        assert!(wrong_format.exists());
+        assert!(!failed_capture.exists());
+    }
+
+    #[test]
+    fn perf_gc_skips_disappeared_or_replaced_candidates() {
+        let dir = tempdir().unwrap();
+        let replaced = perf_file(dir.path(), "replaced", 32, 30);
+        let removed = perf_file(dir.path(), "removed", 32, 30);
+        let mut candidates = collect_perf_candidates(dir.path(), 7, 0, &BTreeSet::new()).unwrap();
+        assert_eq!(candidates.len(), 2);
+
+        fs::remove_file(removed).unwrap();
+        fs::remove_file(&replaced).unwrap();
+        fs::create_dir(&replaced).unwrap();
+        assert_eq!(apply_gc_candidates(&mut candidates, false).unwrap(), 0);
+        assert!(replaced.is_dir());
     }
 
     #[test]
@@ -566,7 +678,7 @@ mod tests {
         config.service.state_dir = dir.path().to_path_buf();
         config.service.perf_retention_days = 7;
         fs::create_dir_all(dir.path().join("perf")).unwrap();
-        perf_file(&dir.path().join("perf"), "old.data", 10, 30);
+        perf_file(&dir.path().join("perf"), "old", 10, 30);
         fs::create_dir_all(dir.path().join("proposals/7-a")).unwrap();
         fs::create_dir_all(dir.path().join("proposals/7-b")).unwrap();
         fs::create_dir_all(dir.path().join("proposals/7-c")).unwrap();
@@ -581,7 +693,7 @@ mod tests {
         .unwrap();
         apply_gc_candidates(&mut candidates, false).unwrap();
 
-        assert!(!dir.path().join("perf/old.data").exists());
+        assert!(!dir.path().join("perf").join(capture_name("old")).exists());
         assert!(dir.path().join("proposals/7-a").exists());
         assert!(dir.path().join("proposals/7-b").exists());
         assert!(dir.path().join("proposals/7-c").exists());

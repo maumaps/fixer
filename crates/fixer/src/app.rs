@@ -415,7 +415,9 @@ impl App {
         };
 
         let mut options = options;
-        options.protected_paths = self.store.list_unpublished_ready_proposal_bundle_paths()?;
+        if !options.perf_only {
+            options.protected_paths = self.store.list_unpublished_ready_proposal_bundle_paths()?;
+        }
         options.protected_perf_paths = self.store.list_live_perf_data_paths()?;
         let mut entries = gc::collect_gc_candidates(&self.config, &options)?;
         let bytes_reclaimed = gc::apply_gc_candidates(&mut entries, options.dry_run)?;
