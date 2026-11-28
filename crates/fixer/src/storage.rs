@@ -2114,6 +2114,31 @@ impl Store {
         Ok(())
     }
 
+    /// Drop dbus-wedge findings (live or journal-only) that this cycle did not
+    /// re-observe, i.e. the wedge is gone and its journal evidence aged out.
+    pub fn prune_dbus_wedge_findings(&self, current_fingerprints: &[String]) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, fingerprint
+            FROM findings
+            WHERE kind = 'investigation'
+              AND json_extract(details_json, '$.subsystem') = 'dbus-wedge'
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let findings = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (finding_id, fingerprint) in findings {
+            if current_fingerprints.iter().any(|item| item == &fingerprint) {
+                continue;
+            }
+            self.delete_finding_cascade(finding_id)?;
+        }
+        Ok(())
+    }
+
     pub fn prune_stuck_process_investigation_findings(
         &self,
         assessed_source_fingerprints: &[String],

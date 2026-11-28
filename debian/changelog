@@ -1,3 +1,11 @@
+fixer (0.256.0-1) unstable; urgency=medium
+
+  * Investigate D-Bus connections that stop being read. A wedged client
+    lets dbus-broker exhaust the per-UID quota and disconnect unrelated
+    peers; attribute the QtDBus cross-thread watch toggle to libQt6DBus.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Sat, 28 Nov 2026 11:20:42 +0400
+
 fixer (0.255.0-1) unstable; urgency=medium
 
   * Limit perf cleanup to collector scratch and add a perf-only GC

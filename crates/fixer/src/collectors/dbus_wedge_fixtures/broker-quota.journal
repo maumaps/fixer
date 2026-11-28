@@ -1,0 +1,16 @@
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: UID 1000 exceeded its 'bytes' quota on UID 1000.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.66 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.464160 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.1356547 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.1453101 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.90 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:52:00+04:00 host dbus-broker[4489]: Peer :1.96 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T09:55:41+04:00 host dbus-broker[4489]: Peer :1.1110021 is being disconnected as it does not have the resources to perform an operation.
+2026-11-28T10:00:24+04:00 host dbus-broker[4489]: Peer :1.1787403 is being disconnected as it does not have the resources to perform an operation.
+2026-11-28T10:03:35+04:00 host dbus-broker[4489]: Peer :1.1787930 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T10:03:36+04:00 host dbus-broker[4489]: Peer :1.1787695 is being disconnected as it does not have the resources to perform an operation.
+2026-11-28T10:09:00+04:00 host dbus-broker[4489]: Peer :1.71 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T10:09:00+04:00 host dbus-broker[4489]: Peer :1.50 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T10:09:00+04:00 host dbus-broker[4489]: Peer :1.1259052 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T10:09:40+04:00 host dbus-broker[4489]: Peer :1.1788305 is being disconnected as it does not have the resources to receive a signal it subscribed to.
+2026-11-28T10:09:42+04:00 host dbus-broker[4489]: Peer :1.1788163 is being disconnected as it does not have the resources to perform an operation.

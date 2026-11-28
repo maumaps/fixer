@@ -71,6 +71,16 @@ pub struct ServiceConfig {
     pub stuck_process_min_runtime_seconds: u64,
     #[serde(default = "default_stuck_process_investigation_limit")]
     pub stuck_process_investigation_limit: usize,
+    #[serde(default = "default_true")]
+    pub auto_investigate_dbus_wedges: bool,
+    #[serde(default = "default_dbus_wedge_investigation_cooldown")]
+    pub dbus_wedge_investigation_cooldown_seconds: u64,
+    #[serde(default = "default_dbus_wedge_recv_queue_threshold")]
+    pub dbus_wedge_recv_queue_threshold_bytes: u64,
+    #[serde(default = "default_dbus_wedge_sample_interval")]
+    pub dbus_wedge_sample_interval_seconds: u64,
+    #[serde(default = "default_dbus_wedge_investigation_limit")]
+    pub dbus_wedge_investigation_limit: usize,
     #[serde(default = "default_hotspot_investigation_retention_days")]
     pub hotspot_investigation_retention_days: u64,
     #[serde(default = "default_proposal_bundle_retention_days")]
@@ -279,6 +289,11 @@ impl Default for ServiceConfig {
                 default_stuck_process_investigation_cooldown(),
             stuck_process_min_runtime_seconds: default_stuck_process_min_runtime(),
             stuck_process_investigation_limit: default_stuck_process_investigation_limit(),
+            auto_investigate_dbus_wedges: true,
+            dbus_wedge_investigation_cooldown_seconds: default_dbus_wedge_investigation_cooldown(),
+            dbus_wedge_recv_queue_threshold_bytes: default_dbus_wedge_recv_queue_threshold(),
+            dbus_wedge_sample_interval_seconds: default_dbus_wedge_sample_interval(),
+            dbus_wedge_investigation_limit: default_dbus_wedge_investigation_limit(),
             hotspot_investigation_retention_days: default_hotspot_investigation_retention_days(),
             proposal_bundle_retention_days: default_proposal_bundle_retention_days(),
             proposal_bundle_keep_per_opportunity: default_proposal_bundle_keep_per_opportunity(),
@@ -495,6 +510,22 @@ fn default_stuck_process_min_runtime() -> u64 {
 }
 
 fn default_stuck_process_investigation_limit() -> usize {
+    3
+}
+
+fn default_dbus_wedge_investigation_cooldown() -> u64 {
+    3600
+}
+
+fn default_dbus_wedge_recv_queue_threshold() -> u64 {
+    65_536
+}
+
+fn default_dbus_wedge_sample_interval() -> u64 {
+    5
+}
+
+fn default_dbus_wedge_investigation_limit() -> usize {
     3
 }
 

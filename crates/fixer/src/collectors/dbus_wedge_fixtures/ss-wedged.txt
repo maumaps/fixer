@@ -1,0 +1,2 @@
+Netid State Recv-Q Send-Q                                                                             Local Address:Port       Peer Address:Port      Process
+u_str ESTAB 224180 0                                                                                              * 2352315               * 2204815    users:(("plasmashell",pid=34746,fd=6))

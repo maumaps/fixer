@@ -48,6 +48,7 @@ const STUCK_PROCESS_INVESTIGATION_SUBSYSTEM: &str = "stuck-process";
 const DESKTOP_RESUME_INVESTIGATION_SUBSYSTEM: &str = "desktop-resume";
 const DESKTOP_GRAPHICS_SESSION_INVESTIGATION_SUBSYSTEM: &str = "desktop-graphics-session";
 const DESKTOP_INPUT_CONFIG_INVESTIGATION_SUBSYSTEM: &str = "desktop-input-config";
+const DBUS_WEDGE_INVESTIGATION_SUBSYSTEM: &str = "dbus-wedge";
 const NETWORK_DRIVER_HANG_INVESTIGATION_SUBSYSTEM: &str = "network-driver-hang";
 static DKMS_STATUS_OUTPUT_CACHE: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
 static MODINFO_MODULE_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> =
@@ -60,6 +61,8 @@ const RUNAWAY_SEQUENCE_WINDOW: usize = 3;
 const RUNAWAY_BACKTRACE_FRAME_LIMIT: usize = 8;
 const RUNAWAY_BACKTRACE_CLUSTER_LIMIT: usize = 6;
 const STUCK_PROCESS_FD_TARGET_LIMIT: usize = 8;
+
+mod dbus_wedge;
 
 #[derive(Debug, Default, Clone)]
 pub struct CollectReport {
@@ -81,6 +84,7 @@ pub fn collect_once(config: &FixerConfig, store: &Store) -> Result<CollectReport
         report.artifacts_seen += collect_process_artifacts(store)?;
         report.findings_seen += collect_stuck_process_investigations(config, store)?;
     }
+    report.findings_seen += dbus_wedge::collect_dbus_wedge_investigations(config, store)?;
     report.artifacts_seen += collect_repos(&config.service.watched_repos, store)?;
     if config.service.collect_crashes {
         report.findings_seen += collect_crashes(config, store)?;
