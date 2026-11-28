@@ -19,7 +19,18 @@ apt-get update
 apt-get install -y -o Dpkg::Options::=--force-confold fixer
 systemctl enable --now fixer.service
 
-/usr/bin/fixerd --config /etc/fixer/fixer.toml collect-once >/dev/null
+# The package restarts the daemon, which starts its own collection cycle at
+# once and holds the database while it runs. A second collector here only
+# races it for the SQLite lock, so check instead that the new daemon stays up.
+started=$(systemctl show -p ExecMainStartTimestampMonotonic --value fixer.service)
+sleep 20
+if [ "$(systemctl is-active fixer.service)" != active ] ||
+    [ "$(systemctl show -p ExecMainStartTimestampMonotonic --value fixer.service)" != "$started" ]; then
+    echo "fixer.service did not stay up after the upgrade" >&2
+    journalctl -u fixer.service -n 30 --no-pager >&2
+    exit 1
+fi
+
 if [ "$FIXER_POST_UPGRADE_SYNC" = "1" ]; then
     /usr/bin/fixer --config /etc/fixer/fixer.toml sync >/dev/null || true
 fi
