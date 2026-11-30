@@ -224,6 +224,18 @@ impl App {
         Ok(())
     }
 
+    /// Runs the ecosystem adapter's validation commands and records each in
+    /// `validation_runs`.
+    ///
+    /// This is deliberately not wired into the daemon or the worker: its only
+    /// caller is the manual `fixer validate <id>` command (bin/fixer.rs,
+    /// `Commands::Validate`), which is why `validation_runs` stays empty on a
+    /// worker-only install. It also validates a freshly acquired, UNPATCHED
+    /// workspace, not a proposal's patched snapshot, so calling it after a
+    /// proposal would prove nothing about the diff. Running upstream build and
+    /// test commands from the service is an execution-sandbox decision that
+    /// belongs to the owner; until then Codex's own `## Validation` section in
+    /// the proposal is the only validation a proposal carries.
     pub fn validate(&self, opportunity_id: i64) -> Result<Vec<(String, String)>> {
         let opportunity = self.store.get_opportunity(opportunity_id)?;
         let workspace = ensure_workspace_for_opportunity(&self.config, &opportunity)?;
