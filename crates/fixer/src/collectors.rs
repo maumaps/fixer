@@ -3512,6 +3512,25 @@ fn parse_desktop_graphics_session_failure(raw: &str) -> Option<DesktopGraphicsSe
     let mut seen_session_lines = BTreeSet::new();
     let mut marker_kinds = BTreeSet::new();
 
+    let graphics_reporters = lines
+        .iter()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("libegl warning")
+                || lower.contains("mesa-loader")
+                || lower.contains("qthreadstorage")
+                || lower.contains("qt.qpa.wayland")
+                || lower.contains("placeholder screen")
+        })
+        .filter_map(|line| {
+            process_re
+                .captures(line)
+                .and_then(|captures| captures.name("process"))
+                .map(|value| value.as_str())
+                .and_then(normalize_desktop_graphics_process_name)
+        })
+        .collect::<BTreeSet<_>>();
+
     for line in &lines {
         let lower = line.to_ascii_lowercase();
         let process_name = process_re
@@ -3534,8 +3553,24 @@ fn parse_desktop_graphics_session_failure(raw: &str) -> Option<DesktopGraphicsSe
             || lower
                 .contains("wayland compositor doesn't seem to be processing events fast enough")
             || lower.contains("main thread was hanging temporarily");
-        let line_is_crash =
-            lower.contains("terminated abnormally") || lower.contains("dumped core");
+        // A coredump only belongs to this family when the crashing program is
+        // part of the desktop session / graphics stack. The journal query matches
+        // every coredump on the machine, and unrelated command-line programs
+        // (fuzz harnesses, database servers, debuggers) used to be filed as
+        // "KDE Wayland desktop failure" and, through the fingerprint's app list,
+        // as a new finding per harness name.
+        let coredump_process = coredump_re
+            .captures(line)
+            .and_then(|captures| captures.name("process"))
+            .map(|value| value.as_str())
+            .and_then(normalize_desktop_graphics_process_name);
+        // ... or the program itself reported graphics/session trouble in this
+        // window (a Qt/EGL application that then crashed).
+        let line_is_crash = (lower.contains("terminated abnormally")
+            || lower.contains("dumped core"))
+            && coredump_process.is_some_and(|process| {
+                is_desktop_session_process(process) || graphics_reporters.contains(process)
+            });
 
         if line_is_warning {
             if seen_warning_lines.insert(line.clone()) {
@@ -3570,12 +3605,7 @@ fn parse_desktop_graphics_session_failure(raw: &str) -> Option<DesktopGraphicsSe
                 affected_apps.push(process.to_string());
             }
         }
-        if let Some(process) = coredump_re
-            .captures(line)
-            .and_then(|captures| captures.name("process"))
-            .map(|value| value.as_str())
-            .and_then(normalize_desktop_graphics_process_name)
-        {
+        if let Some(process) = coredump_process.filter(|_| line_is_crash) {
             if seen_crashes.insert(process.to_string()) {
                 crashed_processes.push(process.to_string());
             }
@@ -3609,6 +3639,20 @@ fn parse_desktop_graphics_session_failure(raw: &str) -> Option<DesktopGraphicsSe
         package_name,
         package_metadata,
     })
+}
+
+/// Programs that make up the desktop session and its graphics stack: the
+/// compositor, shell, display manager, portals and the KDE session services.
+/// Ordinary applications and command-line programs are not.
+fn is_desktop_session_process(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "kwin", "plasma", "startplasma", "ksmserver", "kded", "krunner", "kscreen",
+        "kactivitymanagerd", "kglobalaccel", "ksecretd", "kwalletd", "powerdevil",
+        "org_kde_", "xdg-desktop-portal", "xwayland", "xorg", "sddm", "gdm", "gnome-shell",
+        "mutter", "pipewire", "wireplumber",
+    ];
+    let lower = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 fn normalize_desktop_graphics_process_name(raw: &str) -> Option<&str> {
@@ -10774,5 +10818,35 @@ Mar 30 10:12:34 host kernel: e1000e 0000:00:19.0 eth0: Detected Hardware Unit Ha
     fn kernel_warning_candidates_extract_driver_from_netdev_watchdog() {
         let line = "Mar 30 10:12:34 host kernel: NETDEV WATCHDOG: eth0 (e1000e): transmit queue 0 timed out 10280 ms";
         assert_eq!(kernel_warning_module_candidates(line), vec!["e1000e"]);
+    }
+
+    #[test]
+    fn unrelated_coredumps_are_not_filed_as_desktop_graphics_failures() {
+        // Lines taken from a real boot journal, host name replaced. The warnings are
+        // a real compositor stall; the coredumps are command-line fuzz harnesses and
+        // a database server that happened to crash in the same window.
+        let raw = "\
+Nov 30 20:56:09 host kwin_wayland_wrapper[526648]: kwin_wayland_drm: The main thread was hanging temporarily!\n\
+Nov 30 20:56:06 host kwin_wayland_wrapper[526648]: kwin_wayland_drm: The main thread was hanging temporarily!\n\
+Nov 30 18:10:16 host plasmashell[526691]: qt.qpa.wayland: There are no outputs - creating placeholder screen\n\
+Nov 30 23:34:35 host systemd-coredump[3993649]: Process 3993642 (raster_deserial) of user 1000 terminated abnormally with signal 11/SEGV, processing...\n\
+Nov 30 23:38:47 host systemd-coredump[4118192]: Process 4118187 (encoded_polylin) of user 1000 terminated abnormally with signal 11/SEGV, processing...\n\
+Nov 30 23:28:46 host systemd-coredump[3863380]: Process 3863374 (twkb_import_fuz) of user 1000 terminated abnormally with signal 11/SEGV, processing...\n\
+Nov 30 22:31:50 host systemd-coredump[2115173]: Process 2115165 (postgres) of user 1000 terminated abnormally with signal 11/SEGV, processing...\n";
+        let event = parse_desktop_graphics_session_failure(raw).expect("compositor stall stays");
+        assert!(event.crashed_processes.is_empty(), "{:?}", event.crashed_processes);
+        assert!(event.crash_lines.is_empty());
+        assert!(!event.marker_kinds.contains(&"coredump".to_string()));
+        for harness in ["raster_deserial", "encoded_polylin", "twkb_import_fuz", "postgres"] {
+            assert!(!event.affected_apps.contains(&harness.to_string()), "{harness}");
+        }
+
+        // The same window plus a real compositor crash is still reported as one.
+        let with_kwin = format!(
+            "{raw}Nov 30 23:40:00 host systemd-coredump[1]: Process 5 (kwin_wayland) of user 1000 terminated abnormally with signal 6/ABRT, processing...\n"
+        );
+        let event = parse_desktop_graphics_session_failure(&with_kwin).unwrap();
+        assert_eq!(event.crashed_processes, vec!["kwin_wayland".to_string()]);
+        assert_eq!(event.crash_lines.len(), 1);
     }
 }
