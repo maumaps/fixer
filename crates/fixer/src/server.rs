@@ -2427,8 +2427,15 @@ async fn run_startup_maintenance(
     db: &ServerDb,
     quarantine_corroboration_threshold: i64,
 ) -> Result<()> {
-    backfill_result_classification(db).await?;
-    recluster_current_issue_state(db, quarantine_corroboration_threshold).await
+    backfill_result_classification(db, MAINTENANCE_BATCH_ROWS).await?;
+    recluster_current_issue_state(
+        db,
+        quarantine_corroboration_threshold,
+        MAINTENANCE_BATCH_ROWS,
+    )
+    .await?;
+    tracing::info!("fixer-server startup maintenance finished");
+    Ok(())
 }
 
 async fn ensure_current_schema(db: &ServerDb) -> Result<()> {
@@ -2976,520 +2983,366 @@ async fn ensure_forward_issue_cluster_schema(db: &ServerDb) -> Result<()> {
     Ok(())
 }
 
-async fn backfill_result_classification(db: &ServerDb) -> Result<()> {
+/// Rows fetched per keyset batch while the startup maintenance walks a large
+/// table. A `patch_attempts` row averages ~65 KB of JSON text on production, so
+/// one batch of 32 is ~2 MB of text and well under 30 MB once parsed, cloned
+/// and canonicalised, no matter how many rows the table holds.
+const MAINTENANCE_BATCH_ROWS: usize = 32;
+
+/// Walks `patch_attempts` in primary-key batches, rewrites every row whose
+/// canonical form differs from what is stored, then refreshes
+/// `best_patch_json`/`best_triage_json` of each cluster from that cluster's own
+/// attempts. Peak memory is one batch of attempts plus one cluster's attempts,
+/// independent of the table size.
+///
+/// The previous form did `client.query("SELECT ... FROM patch_attempts")`,
+/// which `tokio_postgres::Client::query` documents as "returning a vector of
+/// the resulting rows": the whole 860 MB of JSON text was buffered, then parsed
+/// into `serde_json::Value`, cloned for the envelope and kept (canonicalised)
+/// in a per-cluster map until the very last cluster was updated, which cost
+/// several GB on a 3.8 GB host. A server-side cursor (`Transaction::bind` +
+/// `query_portal`) was rejected: it needs a transaction on the one shared
+/// `PgClient` connection, and every request handler would then run inside it.
+/// Keyset pagination (`WHERE id > $last ORDER BY id LIMIT n`) needs no state on
+/// the connection and uses the primary-key index.
+async fn backfill_result_classification(db: &ServerDb, batch_rows: usize) -> Result<()> {
     match db {
         ServerDb::Postgres(client) => {
-            let attempt_rows = client
-                .query(
-                    "
-                SELECT id, cluster_id, bundle_json
-                FROM patch_attempts
-                ",
-                    &[],
-                )
-                .await?;
-            let mut attempts_by_cluster = HashMap::<String, Vec<PatchAttempt>>::new();
-            for row in attempt_rows {
-                let attempt_id: String = row.get(0);
-                let cluster_id: String = row.get(1);
-                let bundle_json: Value = row.get(2);
-                let envelope = serde_json::from_value::<WorkerResultEnvelope>(bundle_json.clone())?;
-                let canonical = canonicalize_worker_result_envelope(envelope);
-                attempts_by_cluster
-                    .entry(cluster_id)
-                    .or_default()
-                    .push(canonical.attempt.clone());
-                let canonical_json = serde_json::to_value(&canonical)?;
-                if canonical_json != bundle_json {
-                    client
-                        .execute(
-                            "
-                        UPDATE patch_attempts
-                        SET outcome = $2,
-                            state = $3,
-                            summary = $4,
-                            bundle_json = $5
-                        WHERE id = $1
-                        ",
-                            &[
-                                &attempt_id,
-                                &canonical.attempt.outcome,
-                                &canonical.attempt.state,
-                                &canonical.attempt.summary,
-                                &canonical_json,
-                            ],
-                        )
-                        .await?;
-                }
-            }
-            let cluster_rows = client
-                .query(
-                    "
-                SELECT id, best_patch_json, best_triage_json
-                FROM issue_clusters
-                ",
-                    &[],
-                )
-                .await?;
-            for row in cluster_rows {
-                let cluster_id: String = row.get(0);
-                let mut candidates = attempts_by_cluster.remove(&cluster_id).unwrap_or_default();
-                if let Some(value) = row.get::<_, Option<Value>>(1) {
-                    if let Ok(attempt) = serde_json::from_value::<PatchAttempt>(value) {
-                        candidates.push(canonicalize_patch_attempt(attempt));
-                    }
-                }
-                if let Some(value) = row.get::<_, Option<Value>>(2) {
-                    if let Ok(attempt) = serde_json::from_value::<PatchAttempt>(value) {
-                        candidates.push(canonicalize_patch_attempt(attempt));
-                    }
-                }
-                let (best_patch, best_triage) = best_attempts_from_candidates(candidates);
+            backfill_result_classification_postgres(client, batch_rows).await
+        }
+        ServerDb::Sqlite(path) => backfill_result_classification_sqlite(path, batch_rows),
+    }
+}
+
+async fn backfill_result_classification_postgres(
+    client: &PgClient,
+    batch_rows: usize,
+) -> Result<()> {
+    let limit = batch_rows as i64;
+    // Pass 1: canonicalise stored attempts, one batch at a time. Updating
+    // non-key columns of rows already passed does not disturb the keyset.
+    let mut after: Option<String> = None;
+    loop {
+        let rows = client
+            .query(
+                "
+            SELECT id, cluster_id, bundle_json
+            FROM patch_attempts
+            WHERE ($1::text IS NULL OR id > $1)
+            ORDER BY id
+            LIMIT $2
+            ",
+                &[&after, &limit],
+            )
+            .await?;
+        for row in &rows {
+            let attempt_id: String = row.get(0);
+            let bundle_json: Value = row.get(2);
+            // Deserialize from the borrowed value; the former
+            // `from_value(bundle_json.clone())` doubled every document's live size.
+            let envelope = WorkerResultEnvelope::deserialize(&bundle_json)?;
+            let canonical = canonicalize_worker_result_envelope(envelope);
+            let canonical_json = serde_json::to_value(&canonical)?;
+            if canonical_json != bundle_json {
                 client
                     .execute(
                         "
-                    UPDATE issue_clusters
-                    SET best_patch_json = $2,
-                        best_triage_json = $3
+                    UPDATE patch_attempts
+                    SET outcome = $2,
+                        state = $3,
+                        summary = $4,
+                        bundle_json = $5
                     WHERE id = $1
                     ",
                         &[
-                            &cluster_id,
-                            &best_patch.as_ref().map(serde_json::to_value).transpose()?,
-                            &best_triage.as_ref().map(serde_json::to_value).transpose()?,
+                            &attempt_id,
+                            &canonical.attempt.outcome,
+                            &canonical.attempt.state,
+                            &canonical.attempt.summary,
+                            &canonical_json,
                         ],
                     )
                     .await?;
             }
         }
-        ServerDb::Sqlite(path) => {
-            let connection = sqlite_connection(path)?;
-            let mut attempt_stmt = connection.prepare(
+        match rows.last() {
+            Some(last) if rows.len() == batch_rows => after = Some(last.get(0)),
+            _ => break,
+        }
+    }
+    // Pass 2: per cluster. The old code kept every canonical attempt of every
+    // cluster in one HashMap until the last cluster was written; here a
+    // cluster's attempts live only while that cluster is processed, and are
+    // fetched through idx_patch_attempts_cluster_created. The attempts are the
+    // ones pass 1 just stored in canonical form, so they are parsed, not
+    // canonicalised a second time.
+    let mut after: Option<String> = None;
+    loop {
+        let clusters = client
+            .query(
                 "
-                SELECT id, cluster_id, bundle_json
-                FROM patch_attempts
-                ",
-            )?;
-            let attempt_rows = attempt_stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            let mut attempts_by_cluster = HashMap::<String, Vec<PatchAttempt>>::new();
-            for row in attempt_rows {
-                let (attempt_id, cluster_id, bundle_json) = row?;
-                let envelope = serde_json::from_str::<WorkerResultEnvelope>(&bundle_json)?;
-                let canonical = canonicalize_worker_result_envelope(envelope);
-                attempts_by_cluster
-                    .entry(cluster_id)
-                    .or_default()
-                    .push(canonical.attempt.clone());
-                let canonical_json = serde_json::to_string(&canonical)?;
-                if canonical_json != bundle_json {
-                    connection.execute(
-                        "
-                        UPDATE patch_attempts
-                        SET outcome = ?2,
-                            state = ?3,
-                            summary = ?4,
-                            bundle_json = ?5
-                        WHERE id = ?1
-                        ",
-                        params![
-                            attempt_id,
-                            canonical.attempt.outcome,
-                            canonical.attempt.state,
-                            canonical.attempt.summary,
-                            canonical_json,
-                        ],
-                    )?;
+            SELECT id, best_patch_json, best_triage_json
+            FROM issue_clusters
+            WHERE ($1::text IS NULL OR id > $1)
+            ORDER BY id
+            LIMIT $2
+            ",
+                &[&after, &limit],
+            )
+            .await?;
+        for row in &clusters {
+            let cluster_id: String = row.get(0);
+            let attempts = client
+                .query(
+                    "SELECT bundle_json FROM patch_attempts WHERE cluster_id = $1 ORDER BY id",
+                    &[&cluster_id],
+                )
+                .await?;
+            let mut candidates = Vec::with_capacity(attempts.len() + 2);
+            for attempt_row in attempts {
+                let bundle_json: Value = attempt_row.get(0);
+                candidates
+                    .push(serde_json::from_value::<WorkerResultEnvelope>(bundle_json)?.attempt);
+            }
+            for index in [1, 2] {
+                if let Some(value) = row.get::<_, Option<Value>>(index)
+                    && let Ok(attempt) = serde_json::from_value::<PatchAttempt>(value)
+                {
+                    candidates.push(canonicalize_patch_attempt(attempt));
                 }
             }
-            let mut cluster_stmt = connection.prepare(
-                "
-                SELECT id, best_patch_json, best_triage_json
-                FROM issue_clusters
-                ",
-            )?;
-            let cluster_rows = cluster_stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for row in cluster_rows {
-                let (cluster_id, best_patch_raw, best_triage_raw) = row?;
-                let mut candidates = attempts_by_cluster.remove(&cluster_id).unwrap_or_default();
-                if let Some(raw) = best_patch_raw {
-                    if let Ok(attempt) = serde_json::from_str::<PatchAttempt>(&raw) {
-                        candidates.push(canonicalize_patch_attempt(attempt));
-                    }
-                }
-                if let Some(raw) = best_triage_raw {
-                    if let Ok(attempt) = serde_json::from_str::<PatchAttempt>(&raw) {
-                        candidates.push(canonicalize_patch_attempt(attempt));
-                    }
-                }
-                let (best_patch, best_triage) = best_attempts_from_candidates(candidates);
-                connection.execute(
+            let (best_patch, best_triage) = best_attempts_from_candidates(candidates);
+            client
+                .execute(
                     "
-                    UPDATE issue_clusters
-                    SET best_patch_json = ?2,
-                        best_triage_json = ?3
-                    WHERE id = ?1
-                    ",
-                    params![
-                        cluster_id,
-                        best_patch.as_ref().map(serde_json::to_string).transpose()?,
-                        best_triage
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
+                UPDATE issue_clusters
+                SET best_patch_json = $2,
+                    best_triage_json = $3
+                WHERE id = $1
+                ",
+                    &[
+                        &cluster_id,
+                        &best_patch.as_ref().map(serde_json::to_value).transpose()?,
+                        &best_triage.as_ref().map(serde_json::to_value).transpose()?,
                     ],
-                )?;
-            }
+                )
+                .await?;
+        }
+        match clusters.last() {
+            Some(last) if clusters.len() == batch_rows => after = Some(last.get(0)),
+            _ => break,
         }
     }
     Ok(())
 }
 
+/// SQLite twin of [`backfill_result_classification_postgres`]; same keyset
+/// batching, kept synchronous because `rusqlite::Connection` is not `Sync`.
+fn backfill_result_classification_sqlite(path: &Path, batch_rows: usize) -> Result<()> {
+    let connection = sqlite_connection(path)?;
+    let limit = batch_rows as i64;
+    let mut after: Option<String> = None;
+    loop {
+        let rows = {
+            let mut stmt = connection.prepare(
+                "
+                SELECT id, cluster_id, bundle_json
+                FROM patch_attempts
+                WHERE (?1 IS NULL OR id > ?1)
+                ORDER BY id
+                LIMIT ?2
+                ",
+            )?;
+            stmt.query_map(params![after, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (attempt_id, _cluster_id, bundle_json) in &rows {
+            let envelope = serde_json::from_str::<WorkerResultEnvelope>(bundle_json)?;
+            let canonical = canonicalize_worker_result_envelope(envelope);
+            let canonical_json = serde_json::to_string(&canonical)?;
+            if &canonical_json != bundle_json {
+                connection.execute(
+                    "
+                    UPDATE patch_attempts
+                    SET outcome = ?2,
+                        state = ?3,
+                        summary = ?4,
+                        bundle_json = ?5
+                    WHERE id = ?1
+                    ",
+                    params![
+                        attempt_id,
+                        canonical.attempt.outcome,
+                        canonical.attempt.state,
+                        canonical.attempt.summary,
+                        canonical_json,
+                    ],
+                )?;
+            }
+        }
+        match rows.last() {
+            Some(last) if rows.len() == batch_rows => after = Some(last.0.clone()),
+            _ => break,
+        }
+    }
+    let mut after: Option<String> = None;
+    loop {
+        let clusters = {
+            let mut stmt = connection.prepare(
+                "
+                SELECT id, best_patch_json, best_triage_json
+                FROM issue_clusters
+                WHERE (?1 IS NULL OR id > ?1)
+                ORDER BY id
+                LIMIT ?2
+                ",
+            )?;
+            stmt.query_map(params![after, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (cluster_id, best_patch_raw, best_triage_raw) in &clusters {
+            let mut candidates = {
+                let mut stmt = connection.prepare(
+                    "SELECT bundle_json FROM patch_attempts WHERE cluster_id = ?1 ORDER BY id",
+                )?;
+                let raws = stmt
+                    .query_map([cluster_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut attempts = Vec::with_capacity(raws.len() + 2);
+                for raw in raws {
+                    attempts.push(serde_json::from_str::<WorkerResultEnvelope>(&raw)?.attempt);
+                }
+                attempts
+            };
+            for raw in [best_patch_raw, best_triage_raw].into_iter().flatten() {
+                if let Ok(attempt) = serde_json::from_str::<PatchAttempt>(raw) {
+                    candidates.push(canonicalize_patch_attempt(attempt));
+                }
+            }
+            let (best_patch, best_triage) = best_attempts_from_candidates(candidates);
+            connection.execute(
+                "
+                UPDATE issue_clusters
+                SET best_patch_json = ?2,
+                    best_triage_json = ?3
+                WHERE id = ?1
+                ",
+                params![
+                    cluster_id,
+                    best_patch.as_ref().map(serde_json::to_string).transpose()?,
+                    best_triage
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                ],
+            )?;
+        }
+        match clusters.last() {
+            Some(last) if clusters.len() == batch_rows => after = Some(last.0.clone()),
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+const ISSUE_CLUSTER_COLUMNS: &str = "id, cluster_key, kind, title, summary, public_title, public_summary, \
+    public_visible, package_name, source_package, ecosystem, severity, score, \
+    corroboration_count, quarantined, promoted, representative_json, \
+    best_patch_json, best_triage_json, last_seen";
+const WORKER_LEASE_COLUMNS: &str =
+    "id, cluster_id, install_id, state, leased_at, expires_at, work_json";
+const EVIDENCE_REQUEST_COLUMNS: &str = "id, issue_id, requested_by_install_id, reason, \
+    requested_fields_json, requested_at, response_json";
+
+/// Rebuilds the cluster state when the stored clusters disagree with what the
+/// current clustering rules compute (new rules, duplicate keys, stale public
+/// fields). Peak memory is one keyset batch plus the small per-cluster plan.
+///
+/// The previous form (`load_current_issue_state`) ran five `query(...)` calls
+/// that each materialised a whole table (`patch_attempts` 862 MB of JSON text,
+/// `worker_leases` 358 MB, `issue_clusters`, `cluster_reports`,
+/// `evidence_requests`) into one `CurrentIssueState` before looking at any row,
+/// and then, even when nothing needed reclustering, kept all of it alive until
+/// the check finished. Here the decision needs only a streamed pass over
+/// `issue_clusters`; the write path streams the other tables out of server-side
+/// temp copies (see `recluster_postgres`).
 async fn recluster_current_issue_state(
     db: &ServerDb,
     quarantine_corroboration_threshold: i64,
+    batch_rows: usize,
 ) -> Result<()> {
-    let state = load_current_issue_state(db).await?;
-    let reclustered = tokio::task::spawn_blocking(move || {
-        recluster_issue_state(state, quarantine_corroboration_threshold)
-    })
-    .await
-    .context("recluster worker panicked")??;
-    let Some(reclustered) = reclustered else {
-        return Ok(());
-    };
-    write_reclustered_issue_state(db, &reclustered).await
-}
-
-async fn load_current_issue_state(db: &ServerDb) -> Result<CurrentIssueState> {
     match db {
         ServerDb::Postgres(client) => {
-            let issue_clusters = client
-                .query(
-                    "
-                SELECT id, cluster_key, kind, title, summary, public_title, public_summary,
-                       public_visible, package_name, source_package, ecosystem, severity, score,
-                       corroboration_count, quarantined, promoted, representative_json,
-                       best_patch_json, best_triage_json, last_seen
-                FROM issue_clusters
-                ",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| CurrentIssueCluster {
-                    id: row.get(0),
-                    cluster_key: row.get(1),
-                    kind: row.get(2),
-                    title: row.get(3),
-                    summary: row.get(4),
-                    public_title: row.get(5),
-                    public_summary: row.get(6),
-                    public_visible: row.get(7),
-                    package_name: row.get(8),
-                    source_package: row.get(9),
-                    ecosystem: row.get(10),
-                    severity: row.get(11),
-                    score: row.get(12),
-                    corroboration_count: row.get(13),
-                    quarantined: row.get(14),
-                    promoted: row.get(15),
-                    representative_json: row.get(16),
-                    best_patch_json: row.get(17),
-                    best_triage_json: row.get(18),
-                    last_seen: row.get::<_, DateTime<Utc>>(19).to_rfc3339(),
-                })
-                .collect::<Vec<_>>();
-            let cluster_reports = client
-                .query(
-                    "
-                SELECT cluster_id, install_id, submission_id, created_at
-                FROM cluster_reports
-                ",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| CurrentClusterReport {
-                    cluster_id: row.get(0),
-                    install_id: row.get(1),
-                    submission_id: row.get(2),
-                    created_at: row.get::<_, DateTime<Utc>>(3).to_rfc3339(),
-                })
-                .collect::<Vec<_>>();
-            let worker_leases = client
-                .query(
-                    "
-                SELECT id, cluster_id, install_id, state, leased_at, expires_at, work_json
-                FROM worker_leases
-                ",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| CurrentWorkerLease {
-                    id: row.get(0),
-                    cluster_id: row.get(1),
-                    install_id: row.get(2),
-                    state: row.get(3),
-                    leased_at: row.get::<_, DateTime<Utc>>(4).to_rfc3339(),
-                    expires_at: row.get::<_, DateTime<Utc>>(5).to_rfc3339(),
-                    work_json: row.get(6),
-                })
-                .collect::<Vec<_>>();
-            let patch_attempts = client
-                .query(
-                    "
-                SELECT id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at
-                FROM patch_attempts
-                ",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| CurrentPatchAttempt {
-                    id: row.get(0),
-                    cluster_id: row.get(1),
-                    lease_id: row.get(2),
-                    install_id: row.get(3),
-                    outcome: row.get(4),
-                    state: row.get(5),
-                    summary: row.get(6),
-                    bundle_json: row.get(7),
-                    created_at: row.get::<_, DateTime<Utc>>(8).to_rfc3339(),
-                })
-                .collect::<Vec<_>>();
-            let evidence_requests = client
-                .query(
-                    "
-                SELECT id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json
-                FROM evidence_requests
-                ",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| CurrentEvidenceRequest {
-                    id: row.get(0),
-                    issue_id: row.get(1),
-                    requested_by_install_id: row.get(2),
-                    reason: row.get(3),
-                    requested_fields_json: row.get(4),
-                    requested_at: row.get::<_, DateTime<Utc>>(5).to_rfc3339(),
-                    response_json: row.get(6),
-                })
-                .collect::<Vec<_>>();
-            Ok(CurrentIssueState {
-                issue_clusters,
-                cluster_reports,
-                worker_leases,
-                patch_attempts,
-                evidence_requests,
-            })
+            recluster_postgres(client, quarantine_corroboration_threshold, batch_rows).await
         }
         ServerDb::Sqlite(path) => {
-            let connection = sqlite_connection(path)?;
-            let mut issue_stmt = connection.prepare(
-                "
-                SELECT id, cluster_key, kind, title, summary, public_title, public_summary,
-                       public_visible, package_name, source_package, ecosystem, severity, score,
-                       corroboration_count, quarantined, promoted, representative_json,
-                       best_patch_json, best_triage_json, last_seen
-                FROM issue_clusters
-                ",
-            )?;
-            let issue_clusters = issue_stmt
-                .query_map([], |row| {
-                    Ok(CurrentIssueCluster {
-                        id: row.get(0)?,
-                        cluster_key: row.get(1)?,
-                        kind: row.get(2)?,
-                        title: row.get(3)?,
-                        summary: row.get(4)?,
-                        public_title: row.get(5)?,
-                        public_summary: row.get(6)?,
-                        public_visible: row.get::<_, i64>(7)? != 0,
-                        package_name: row.get(8)?,
-                        source_package: row.get(9)?,
-                        ecosystem: row.get(10)?,
-                        severity: row.get(11)?,
-                        score: row.get(12)?,
-                        corroboration_count: row.get(13)?,
-                        quarantined: row.get::<_, i64>(14)? != 0,
-                        promoted: row.get::<_, i64>(15)? != 0,
-                        representative_json: serde_json::from_str(&row.get::<_, String>(16)?)
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    16,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?,
-                        best_patch_json: row
-                            .get::<_, Option<String>>(17)?
-                            .map(|raw| serde_json::from_str::<Value>(&raw))
-                            .transpose()
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    17,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?,
-                        best_triage_json: row
-                            .get::<_, Option<String>>(18)?
-                            .map(|raw| serde_json::from_str::<Value>(&raw))
-                            .transpose()
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    18,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?,
-                        last_seen: row.get(19)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut report_stmt = connection.prepare(
-                "
-                SELECT cluster_id, install_id, submission_id, created_at
-                FROM cluster_reports
-                ",
-            )?;
-            let cluster_reports = report_stmt
-                .query_map([], |row| {
-                    Ok(CurrentClusterReport {
-                        cluster_id: row.get(0)?,
-                        install_id: row.get(1)?,
-                        submission_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut lease_stmt = connection.prepare(
-                "
-                SELECT id, cluster_id, install_id, state, leased_at, expires_at, work_json
-                FROM worker_leases
-                ",
-            )?;
-            let worker_leases = lease_stmt
-                .query_map([], |row| {
-                    Ok(CurrentWorkerLease {
-                        id: row.get(0)?,
-                        cluster_id: row.get(1)?,
-                        install_id: row.get(2)?,
-                        state: row.get(3)?,
-                        leased_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        work_json: serde_json::from_str(&row.get::<_, String>(6)?).map_err(
-                            |error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    6,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            },
-                        )?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut attempt_stmt = connection.prepare(
-                "
-                SELECT id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at
-                FROM patch_attempts
-                ",
-            )?;
-            let patch_attempts = attempt_stmt
-                .query_map([], |row| {
-                    Ok(CurrentPatchAttempt {
-                        id: row.get(0)?,
-                        cluster_id: row.get(1)?,
-                        lease_id: row.get(2)?,
-                        install_id: row.get(3)?,
-                        outcome: row.get(4)?,
-                        state: row.get(5)?,
-                        summary: row.get(6)?,
-                        bundle_json: serde_json::from_str(&row.get::<_, String>(7)?).map_err(
-                            |error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    7,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            },
-                        )?,
-                        created_at: row.get(8)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut evidence_stmt = connection.prepare(
-                "
-                SELECT id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json
-                FROM evidence_requests
-                ",
-            )?;
-            let evidence_requests = evidence_stmt
-                .query_map([], |row| {
-                    Ok(CurrentEvidenceRequest {
-                        id: row.get(0)?,
-                        issue_id: row.get(1)?,
-                        requested_by_install_id: row.get(2)?,
-                        reason: row.get(3)?,
-                        requested_fields_json: serde_json::from_str(&row.get::<_, String>(4)?)
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    4,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?,
-                        requested_at: row.get(5)?,
-                        response_json: row
-                            .get::<_, Option<String>>(6)?
-                            .map(|raw| serde_json::from_str::<Value>(&raw))
-                            .transpose()
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    6,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(CurrentIssueState {
-                issue_clusters,
-                cluster_reports,
-                worker_leases,
-                patch_attempts,
-                evidence_requests,
-            })
+            recluster_sqlite(path, quarantine_corroboration_threshold, batch_rows)
         }
     }
 }
 
-fn recluster_issue_state(
-    state: CurrentIssueState,
-    quarantine_corroboration_threshold: i64,
-) -> Result<Option<CurrentIssueState>> {
-    let mut grouped_clusters = BTreeMap::<String, CurrentClusterAccumulator>::new();
-    let mut needs_recluster = false;
-    for row in &state.issue_clusters {
+/// Everything the write path needs, built from streamed reads and holding no
+/// large JSON: per-group scalars plus ids that point at the old rows.
+struct ReclusterPlan {
+    groups: Vec<CurrentClusterAccumulator>,
+    cluster_id_map: HashMap<String, String>,
+    cluster_reports: Vec<CurrentClusterReport>,
+    issue_counts: HashMap<String, i64>,
+    best_attempts: BestAttemptIds,
+}
+
+impl ReclusterPlan {
+    fn new(
+        groups: Vec<CurrentClusterAccumulator>,
+        cluster_id_map: HashMap<String, String>,
+        reports: ClusterReportMerger,
+        best_attempts: BestAttemptIds,
+    ) -> Self {
+        let cluster_reports = reports.finish();
+        let mut issue_counts = HashMap::<String, i64>::new();
+        for report in &cluster_reports {
+            *issue_counts.entry(report.cluster_id.clone()).or_default() += 1;
+        }
+        Self {
+            groups,
+            cluster_id_map,
+            cluster_reports,
+            issue_counts,
+            best_attempts,
+        }
+    }
+}
+
+/// Groups clusters by their recomputed key, one row at a time, retaining only
+/// scalars and the ids of the rows that supply the large JSON columns.
+struct ClusterGrouping {
+    grouped: BTreeMap<String, CurrentClusterAccumulator>,
+    needs_recluster: bool,
+}
+
+impl ClusterGrouping {
+    fn new() -> Self {
+        Self {
+            grouped: BTreeMap::new(),
+            needs_recluster: false,
+        }
+    }
+
+    fn observe(&mut self, row: &CurrentIssueCluster) -> Result<()> {
         let representative: SharedOpportunity =
-            serde_json::from_value(row.representative_json.clone())?;
+            SharedOpportunity::deserialize(&row.representative_json)?;
         let cluster_key = cluster_key_for(&representative);
         let public_fields = build_public_issue_fields(&representative);
         let package_name = representative.finding.package_name.clone();
@@ -3505,11 +3358,11 @@ fn recluster_issue_state(
             || (optional_string_is_empty(&row.source_package) && source_package.is_some())
             || refresh_stale_source_package
         {
-            needs_recluster = true;
+            self.needs_recluster = true;
         }
-        match grouped_clusters.entry(cluster_key.clone()) {
+        match self.grouped.entry(cluster_key.clone()) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                needs_recluster = true;
+                self.needs_recluster = true;
                 entry.get_mut().absorb(
                     row,
                     &public_fields,
@@ -3529,57 +3382,48 @@ fn recluster_issue_state(
                 ));
             }
         }
-    }
-    if !needs_recluster {
-        return Ok(None);
+        Ok(())
     }
 
-    let mut cluster_id_map = HashMap::<String, String>::new();
-    let mut issue_clusters = grouped_clusters
-        .into_values()
-        .map(|group| {
-            for existing_id in &group.existing_ids {
-                cluster_id_map.insert(existing_id.clone(), group.canonical_id.clone());
-            }
-            CurrentIssueCluster {
-                id: group.canonical_id,
-                cluster_key: group.cluster_key,
-                kind: group.kind,
-                title: group.title,
-                summary: group.summary,
-                public_title: group.public_title,
-                public_summary: group.public_summary,
-                public_visible: group.public_visible,
-                package_name: group.package_name,
-                source_package: group.source_package,
-                ecosystem: group.ecosystem,
-                severity: group.severity,
-                score: group.score,
-                corroboration_count: 0,
-                quarantined: true,
-                promoted: group.any_promoted,
-                representative_json: group.representative_json,
-                best_patch_json: group.fallback_best_patch_json,
-                best_triage_json: group.fallback_best_triage_json,
-                last_seen: group.last_seen,
-            }
-        })
-        .collect::<Vec<_>>();
+    /// `None` when every stored cluster already matches the current rules.
+    fn finish(self) -> Option<(Vec<CurrentClusterAccumulator>, HashMap<String, String>)> {
+        if !self.needs_recluster {
+            return None;
+        }
+        let mut cluster_id_map = HashMap::<String, String>::new();
+        let groups = self
+            .grouped
+            .into_values()
+            .inspect(|group| {
+                for existing_id in &group.existing_ids {
+                    cluster_id_map.insert(existing_id.clone(), group.canonical_id.clone());
+                }
+            })
+            .collect::<Vec<_>>();
+        Some((groups, cluster_id_map))
+    }
+}
 
-    let mut cluster_report_map = HashMap::<(String, String), CurrentClusterReport>::new();
-    for report in state.cluster_reports {
+/// Keeps the newest report per (canonical cluster, install).
+#[derive(Default)]
+struct ClusterReportMerger {
+    by_key: HashMap<(String, String), CurrentClusterReport>,
+}
+
+impl ClusterReportMerger {
+    fn observe(&mut self, report: CurrentClusterReport, cluster_id_map: &HashMap<String, String>) {
         let Some(cluster_id) = cluster_id_map.get(&report.cluster_id).cloned() else {
-            continue;
+            return;
         };
         let key = (cluster_id.clone(), report.install_id.clone());
-        match cluster_report_map.get_mut(&key) {
+        match self.by_key.get_mut(&key) {
             Some(existing) if report.created_at > existing.created_at => {
-                existing.submission_id = report.submission_id.clone();
-                existing.created_at = report.created_at.clone();
+                existing.submission_id = report.submission_id;
+                existing.created_at = report.created_at;
             }
             Some(_) => {}
             None => {
-                cluster_report_map.insert(
+                self.by_key.insert(
                     key,
                     CurrentClusterReport {
                         cluster_id,
@@ -3591,439 +3435,1450 @@ fn recluster_issue_state(
             }
         }
     }
-    let cluster_reports = cluster_report_map.into_values().collect::<Vec<_>>();
 
+    /// Sorted so the insert order does not depend on hash-map iteration.
+    fn finish(self) -> Vec<CurrentClusterReport> {
+        let mut reports = self.by_key.into_values().collect::<Vec<_>>();
+        reports.sort_by(|a, b| (&a.cluster_id, &a.install_id).cmp(&(&b.cluster_id, &b.install_id)));
+        reports
+    }
+}
+
+/// Newest ready patch/triage attempt per canonical cluster, as
+/// (`created_at`, attempt id). The attempt JSON itself is fetched only for the
+/// winners, instead of keeping a clone of the winner of every cluster.
+#[derive(Default)]
+struct BestAttemptIds {
+    patch: HashMap<String, (String, String)>,
+    triage: HashMap<String, (String, String)>,
+}
+
+impl BestAttemptIds {
+    fn observe(&mut self, cluster_id_map: &HashMap<String, String>, attempt: &CurrentPatchAttempt) {
+        let Some(cluster_id) = cluster_id_map.get(&attempt.cluster_id) else {
+            return;
+        };
+        if attempt.state != "ready" {
+            return;
+        }
+        let slot = match attempt.outcome.as_str() {
+            "patch" => &mut self.patch,
+            "triage" => &mut self.triage,
+            _ => return,
+        };
+        match slot.get_mut(cluster_id) {
+            Some(existing) => {
+                if attempt.created_at > existing.0 {
+                    *existing = (attempt.created_at.clone(), attempt.id.clone());
+                }
+            }
+            None => {
+                slot.insert(
+                    cluster_id.clone(),
+                    (attempt.created_at.clone(), attempt.id.clone()),
+                );
+            }
+        }
+    }
+}
+
+fn remap_worker_lease(
+    lease: CurrentWorkerLease,
+    cluster_id_map: &HashMap<String, String>,
+) -> Option<CurrentWorkerLease> {
+    let cluster_id = cluster_id_map.get(&lease.cluster_id)?;
+    Some(CurrentWorkerLease {
+        work_json: rewrite_work_lease_json(lease.work_json, cluster_id, &lease.id),
+        cluster_id: cluster_id.clone(),
+        id: lease.id,
+        install_id: lease.install_id,
+        state: lease.state,
+        leased_at: lease.leased_at,
+        expires_at: lease.expires_at,
+    })
+}
+
+fn remap_patch_attempt(
+    attempt: CurrentPatchAttempt,
+    cluster_id_map: &HashMap<String, String>,
+) -> Option<CurrentPatchAttempt> {
+    let cluster_id = cluster_id_map.get(&attempt.cluster_id)?;
+    Some(CurrentPatchAttempt {
+        bundle_json: rewrite_worker_result_json(
+            attempt.bundle_json,
+            cluster_id,
+            attempt.lease_id.as_deref(),
+        ),
+        cluster_id: cluster_id.clone(),
+        id: attempt.id,
+        lease_id: attempt.lease_id,
+        install_id: attempt.install_id,
+        outcome: attempt.outcome,
+        state: attempt.state,
+        summary: attempt.summary,
+        created_at: attempt.created_at,
+    })
+}
+
+fn remap_evidence_request(
+    request: CurrentEvidenceRequest,
+    cluster_id_map: &HashMap<String, String>,
+) -> Option<CurrentEvidenceRequest> {
+    let issue_id = cluster_id_map.get(&request.issue_id)?;
+    Some(CurrentEvidenceRequest {
+        issue_id: issue_id.clone(),
+        ..request
+    })
+}
+
+/// The JSON stored as a cluster's best patch/triage when an attempt wins.
+fn best_attempt_payload(attempt: &CurrentPatchAttempt) -> Value {
+    attempt
+        .bundle_json
+        .get("attempt")
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({
+                "cluster_id": attempt.cluster_id,
+                "install_id": attempt.install_id,
+                "outcome": attempt.outcome,
+                "state": attempt.state,
+                "summary": attempt.summary,
+                "bundle_path": Value::Null,
+                "output_path": Value::Null,
+                "validation_status": Value::Null,
+                "details": {},
+                "created_at": attempt.created_at,
+            })
+        })
+}
+
+/// A winning attempt's payload if there is one, otherwise the cluster's old
+/// stored best attempt, re-validated against the current rules.
+fn resolve_best_attempt_json(
+    winner: Option<Value>,
+    fallback: Option<Value>,
+    cluster_id: &str,
+    outcome: &str,
+) -> Result<Option<Value>> {
+    if winner.is_some() {
+        return Ok(winner);
+    }
+    let Some(fallback) = fallback else {
+        return Ok(None);
+    };
+    let fallback = rewrite_patch_attempt_json(fallback, cluster_id);
+    match serde_json::from_value::<PatchAttempt>(fallback) {
+        Ok(attempt) => {
+            let attempt = canonicalize_patch_attempt(attempt);
+            if attempt.state == "ready" && attempt.outcome == outcome {
+                Ok(Some(serde_json::to_value(attempt)?))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn assemble_reclustered_cluster(
+    group: CurrentClusterAccumulator,
+    representative_json: Value,
+    plan: &ReclusterPlan,
+    quarantine_corroboration_threshold: i64,
+    best_patch_json: Option<Value>,
+    best_triage_json: Option<Value>,
+) -> CurrentIssueCluster {
+    let corroboration_count = *plan.issue_counts.get(&group.canonical_id).unwrap_or(&0);
+    let promoted = group.any_promoted || corroboration_count >= quarantine_corroboration_threshold;
+    CurrentIssueCluster {
+        id: group.canonical_id,
+        cluster_key: group.cluster_key,
+        kind: group.kind,
+        title: group.title,
+        summary: group.summary,
+        public_title: group.public_title,
+        public_summary: group.public_summary,
+        public_visible: group.public_visible,
+        package_name: group.package_name,
+        source_package: group.source_package,
+        ecosystem: group.ecosystem,
+        severity: group.severity,
+        score: group.score,
+        corroboration_count,
+        quarantined: !promoted,
+        promoted,
+        representative_json,
+        best_patch_json,
+        best_triage_json,
+        last_seen: group.last_seen,
+    }
+}
+
+// ---- Postgres ---------------------------------------------------------
+
+/// Names of the server-side copies the write transaction reads the old rows from.
+const OLD_ISSUE_CLUSTERS: &str = "maint_old_issue_clusters";
+const OLD_WORKER_LEASES: &str = "maint_old_worker_leases";
+const OLD_PATCH_ATTEMPTS: &str = "maint_old_patch_attempts";
+const OLD_EVIDENCE_REQUESTS: &str = "maint_old_evidence_requests";
+
+async fn recluster_postgres(
+    shared: &PgClient,
+    quarantine_corroboration_threshold: i64,
+    batch_rows: usize,
+) -> Result<()> {
+    // The whole recluster, including the BEGIN, the temp copies, the DELETEs
+    // and the COMMIT, runs on ONE dedicated connection that cannot reconnect.
+    // Rejected: the shared `PgClient`. It silently reconnects when its
+    // connection is closed, so a connection that died after the temp copies
+    // would let the DELETEs run and commit on a fresh autocommit session with
+    // the temp tables gone: every table emptied for good. A session-id check
+    // before each statement would still leave a window between the check and
+    // the statement. With a plain `tokio_postgres::Client` a dropped connection
+    // makes every later statement fail, the server aborts the open transaction,
+    // and the database stays exactly as it was; the next start retries.
+    let dedicated = shared.dedicated().await?;
+    let client: &tokio_postgres::Client = &dedicated;
+    // Read-only planning, one keyset batch at a time. A stored cluster is
+    // dropped after it has been grouped, so only the plan stays resident.
+    // Rejected: one `query("SELECT ... FROM <table>")` per table, which
+    // materialised every table, JSON included, before the first row was looked
+    // at. Keyset batches keep one batch resident.
+    let mut grouping = ClusterGrouping::new();
+    let mut after: Option<String> = None;
+    loop {
+        let batch =
+            pg_issue_clusters_batch(client, "issue_clusters", after.as_deref(), batch_rows).await?;
+        for row in &batch {
+            grouping.observe(row)?;
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => after = Some(last.id.clone()),
+            _ => break,
+        }
+    }
+    let Some((groups, cluster_id_map)) = grouping.finish() else {
+        return Ok(());
+    };
+
+    // cluster_reports: keyset on its primary key (cluster_id, install_id); only
+    // the merged newest-per-install map is kept, not a Vec of every report.
+    let mut reports = ClusterReportMerger::default();
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let batch = pg_cluster_reports_batch(client, after.as_ref(), batch_rows).await?;
+        for report in &batch {
+            reports.observe(report.clone(), &cluster_id_map);
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => {
+                after = Some((last.cluster_id.clone(), last.install_id.clone()))
+            }
+            _ => break,
+        }
+    }
+
+    // patch_attempts: only the columns that decide the winner are read here
+    // (`bundle_json` comes back NULL); the winning documents are fetched by id
+    // afterwards. Rejected: cloning the winning attempt JSON of every cluster
+    // into a map while all attempts sat in memory.
+    let mut best_attempts = BestAttemptIds::default();
+    let mut after: Option<String> = None;
+    loop {
+        let batch = pg_patch_attempts_batch(
+            client,
+            "patch_attempts",
+            after.as_deref(),
+            batch_rows,
+            false,
+        )
+        .await?;
+        for attempt in &batch {
+            best_attempts.observe(&cluster_id_map, attempt);
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => after = Some(last.id.clone()),
+            _ => break,
+        }
+    }
+    let plan = ReclusterPlan::new(groups, cluster_id_map, reports, best_attempts);
+
+    // The rewrite deletes and re-inserts the five tables exactly as before
+    // (the DELETEs also fire the ON DELETE CASCADE / SET NULL of tables that
+    // reference issue_clusters, as they always did). The old rows are first
+    // copied into server-side TEMP tables so they can be streamed back through
+    // the remapping in batches instead of being held in client memory.
+    client.batch_execute("BEGIN").await?;
+    let result =
+        write_reclustered_postgres(client, plan, quarantine_corroboration_threshold, batch_rows)
+            .await;
+    match result {
+        Ok(()) => {
+            recluster_test_hook("before-commit", client).await;
+            client.batch_execute("COMMIT").await?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(error)
+        }
+    }
+}
+
+/// Test-only pause point: kills this session's backend when armed for `point`.
+#[cfg(test)]
+static RECLUSTER_KILL_POINT: std::sync::Mutex<Option<(&'static str, String)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn recluster_test_hook(point: &str, client: &tokio_postgres::Client) {
+    let armed = RECLUSTER_KILL_POINT.lock().unwrap().clone();
+    let Some((target, url)) = armed else { return };
+    if target != point {
+        return;
+    }
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let (killer, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    killer
+        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+        .await
+        .unwrap();
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+}
+
+#[cfg(not(test))]
+async fn recluster_test_hook(_point: &str, _client: &tokio_postgres::Client) {}
+
+async fn write_reclustered_postgres(
+    client: &tokio_postgres::Client,
+    plan: ReclusterPlan,
+    quarantine_corroboration_threshold: i64,
+    batch_rows: usize,
+) -> Result<()> {
+    for (copy, source) in [
+        (OLD_ISSUE_CLUSTERS, "issue_clusters"),
+        (OLD_WORKER_LEASES, "worker_leases"),
+        (OLD_PATCH_ATTEMPTS, "patch_attempts"),
+        (OLD_EVIDENCE_REQUESTS, "evidence_requests"),
+    ] {
+        client
+            .batch_execute(&format!(
+                "CREATE TEMP TABLE {copy} ON COMMIT DROP AS SELECT * FROM {source};
+                 CREATE UNIQUE INDEX {copy}_id ON {copy} (id);"
+            ))
+            .await?;
+    }
+    recluster_test_hook("after-temp-copies", client).await;
+    client.execute("DELETE FROM patch_attempts", &[]).await?;
+    client.execute("DELETE FROM evidence_requests", &[]).await?;
+    client.execute("DELETE FROM worker_leases", &[]).await?;
+    client.execute("DELETE FROM cluster_reports", &[]).await?;
+    client.execute("DELETE FROM issue_clusters", &[]).await?;
+
+    let mut plan = plan;
+    for group in std::mem::take(&mut plan.groups) {
+        let representative =
+            pg_issue_cluster_by_id(client, OLD_ISSUE_CLUSTERS, &group.representative_row_id)
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cluster {} vanished during recluster",
+                        group.representative_row_id
+                    )
+                })?
+                .representative_json;
+        let fallback_patch = match &group.fallback_best_patch_row_id {
+            Some(id) => pg_issue_cluster_by_id(client, OLD_ISSUE_CLUSTERS, id)
+                .await?
+                .and_then(|row| row.best_patch_json),
+            None => None,
+        };
+        let fallback_triage = match &group.fallback_best_triage_row_id {
+            Some(id) => pg_issue_cluster_by_id(client, OLD_ISSUE_CLUSTERS, id)
+                .await?
+                .and_then(|row| row.best_triage_json),
+            None => None,
+        };
+        let mut winner_patch = None;
+        if let Some((_, attempt_id)) = plan.best_attempts.patch.get(&group.canonical_id)
+            && let Some(row) =
+                pg_patch_attempt_by_id(client, OLD_PATCH_ATTEMPTS, attempt_id).await?
+        {
+            winner_patch = remap_patch_attempt(row, &plan.cluster_id_map)
+                .map(|row| best_attempt_payload(&row));
+        }
+        let mut winner_triage = None;
+        if let Some((_, attempt_id)) = plan.best_attempts.triage.get(&group.canonical_id)
+            && let Some(row) =
+                pg_patch_attempt_by_id(client, OLD_PATCH_ATTEMPTS, attempt_id).await?
+        {
+            winner_triage = remap_patch_attempt(row, &plan.cluster_id_map)
+                .map(|row| best_attempt_payload(&row));
+        }
+        let best_patch =
+            resolve_best_attempt_json(winner_patch, fallback_patch, &group.canonical_id, "patch")?;
+        let best_triage = resolve_best_attempt_json(
+            winner_triage,
+            fallback_triage,
+            &group.canonical_id,
+            "triage",
+        )?;
+        let issue = assemble_reclustered_cluster(
+            group,
+            representative,
+            &plan,
+            quarantine_corroboration_threshold,
+            best_patch,
+            best_triage,
+        );
+        pg_insert_issue_cluster(client, &issue).await?;
+    }
+    for report in &plan.cluster_reports {
+        pg_insert_cluster_report(client, report).await?;
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch =
+            pg_worker_leases_batch(client, OLD_WORKER_LEASES, after.as_deref(), batch_rows).await?;
+        let batch_len = batch.len();
+        after = batch.last().map(|lease| lease.id.clone());
+        for lease in batch {
+            if let Some(lease) = remap_worker_lease(lease, &plan.cluster_id_map) {
+                pg_insert_worker_lease(client, &lease).await?;
+            }
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch = pg_patch_attempts_batch(
+            client,
+            OLD_PATCH_ATTEMPTS,
+            after.as_deref(),
+            batch_rows,
+            true,
+        )
+        .await?;
+        let batch_len = batch.len();
+        after = batch.last().map(|attempt| attempt.id.clone());
+        for attempt in batch {
+            if let Some(attempt) = remap_patch_attempt(attempt, &plan.cluster_id_map) {
+                pg_insert_patch_attempt(client, &attempt).await?;
+            }
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch =
+            pg_evidence_requests_batch(client, OLD_EVIDENCE_REQUESTS, after.as_deref(), batch_rows)
+                .await?;
+        let batch_len = batch.len();
+        after = batch.last().map(|request| request.id.clone());
+        for request in batch {
+            if let Some(request) = remap_evidence_request(request, &plan.cluster_id_map) {
+                pg_insert_evidence_request(client, &request).await?;
+            }
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn pg_issue_cluster(row: &Row) -> CurrentIssueCluster {
+    CurrentIssueCluster {
+        id: row.get(0),
+        cluster_key: row.get(1),
+        kind: row.get(2),
+        title: row.get(3),
+        summary: row.get(4),
+        public_title: row.get(5),
+        public_summary: row.get(6),
+        public_visible: row.get(7),
+        package_name: row.get(8),
+        source_package: row.get(9),
+        ecosystem: row.get(10),
+        severity: row.get(11),
+        score: row.get(12),
+        corroboration_count: row.get(13),
+        quarantined: row.get(14),
+        promoted: row.get(15),
+        representative_json: row.get(16),
+        best_patch_json: row.get(17),
+        best_triage_json: row.get(18),
+        last_seen: row.get::<_, DateTime<Utc>>(19).to_rfc3339(),
+    }
+}
+
+fn pg_patch_attempt(row: &Row) -> CurrentPatchAttempt {
+    CurrentPatchAttempt {
+        id: row.get(0),
+        cluster_id: row.get(1),
+        lease_id: row.get(2),
+        install_id: row.get(3),
+        outcome: row.get(4),
+        state: row.get(5),
+        summary: row.get(6),
+        bundle_json: row.get::<_, Option<Value>>(7).unwrap_or(Value::Null),
+        created_at: row.get::<_, DateTime<Utc>>(8).to_rfc3339(),
+    }
+}
+
+fn patch_attempt_columns(with_bundle: bool, null_json: &str) -> String {
+    let bundle = if with_bundle {
+        "bundle_json"
+    } else {
+        null_json
+    };
+    format!(
+        "id, cluster_id, lease_id, install_id, outcome, state, summary, {bundle} AS bundle_json, created_at"
+    )
+}
+
+async fn pg_issue_clusters_batch(
+    client: &tokio_postgres::Client,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CurrentIssueCluster>> {
+    let sql = format!(
+        "SELECT {ISSUE_CLUSTER_COLUMNS} FROM {table} WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"
+    );
+    let rows = client
+        .query(sql.as_str(), &[&after, &(limit as i64)])
+        .await?;
+    Ok(rows.iter().map(pg_issue_cluster).collect())
+}
+
+async fn pg_issue_cluster_by_id(
+    client: &tokio_postgres::Client,
+    table: &str,
+    id: &str,
+) -> Result<Option<CurrentIssueCluster>> {
+    let sql = format!("SELECT {ISSUE_CLUSTER_COLUMNS} FROM {table} WHERE id = $1");
+    Ok(client
+        .query_opt(sql.as_str(), &[&id])
+        .await?
+        .as_ref()
+        .map(pg_issue_cluster))
+}
+
+async fn pg_cluster_reports_batch(
+    client: &tokio_postgres::Client,
+    after: Option<&(String, String)>,
+    limit: usize,
+) -> Result<Vec<CurrentClusterReport>> {
+    let (after_cluster, after_install) = match after {
+        Some((cluster, install)) => (Some(cluster.as_str()), Some(install.as_str())),
+        None => (None, None),
+    };
+    let rows = client
+        .query(
+            "
+        SELECT cluster_id, install_id, submission_id, created_at
+        FROM cluster_reports
+        WHERE ($1::text IS NULL OR (cluster_id, install_id) > ($1::text, $2::text))
+        ORDER BY cluster_id, install_id
+        LIMIT $3
+        ",
+            &[&after_cluster, &after_install, &(limit as i64)],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| CurrentClusterReport {
+            cluster_id: row.get(0),
+            install_id: row.get(1),
+            submission_id: row.get(2),
+            created_at: row.get::<_, DateTime<Utc>>(3).to_rfc3339(),
+        })
+        .collect())
+}
+
+async fn pg_patch_attempts_batch(
+    client: &tokio_postgres::Client,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+    with_bundle: bool,
+) -> Result<Vec<CurrentPatchAttempt>> {
+    let columns = patch_attempt_columns(with_bundle, "NULL::jsonb");
+    let sql = format!(
+        "SELECT {columns} FROM {table} WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"
+    );
+    let rows = client
+        .query(sql.as_str(), &[&after, &(limit as i64)])
+        .await?;
+    Ok(rows.iter().map(pg_patch_attempt).collect())
+}
+
+async fn pg_patch_attempt_by_id(
+    client: &tokio_postgres::Client,
+    table: &str,
+    id: &str,
+) -> Result<Option<CurrentPatchAttempt>> {
+    let columns = patch_attempt_columns(true, "NULL::jsonb");
+    let sql = format!("SELECT {columns} FROM {table} WHERE id = $1");
+    Ok(client
+        .query_opt(sql.as_str(), &[&id])
+        .await?
+        .as_ref()
+        .map(pg_patch_attempt))
+}
+
+async fn pg_worker_leases_batch(
+    client: &tokio_postgres::Client,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CurrentWorkerLease>> {
+    let sql = format!(
+        "SELECT {WORKER_LEASE_COLUMNS} FROM {table} WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"
+    );
+    let rows = client
+        .query(sql.as_str(), &[&after, &(limit as i64)])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| CurrentWorkerLease {
+            id: row.get(0),
+            cluster_id: row.get(1),
+            install_id: row.get(2),
+            state: row.get(3),
+            leased_at: row.get::<_, DateTime<Utc>>(4).to_rfc3339(),
+            expires_at: row.get::<_, DateTime<Utc>>(5).to_rfc3339(),
+            work_json: row.get(6),
+        })
+        .collect())
+}
+
+async fn pg_evidence_requests_batch(
+    client: &tokio_postgres::Client,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CurrentEvidenceRequest>> {
+    let sql = format!(
+        "SELECT {EVIDENCE_REQUEST_COLUMNS} FROM {table} WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"
+    );
+    let rows = client
+        .query(sql.as_str(), &[&after, &(limit as i64)])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| CurrentEvidenceRequest {
+            id: row.get(0),
+            issue_id: row.get(1),
+            requested_by_install_id: row.get(2),
+            reason: row.get(3),
+            requested_fields_json: row.get(4),
+            requested_at: row.get::<_, DateTime<Utc>>(5).to_rfc3339(),
+            response_json: row.get(6),
+        })
+        .collect())
+}
+
+async fn pg_insert_issue_cluster(
+    client: &tokio_postgres::Client,
+    issue: &CurrentIssueCluster,
+) -> Result<()> {
+    client
+        .execute(
+            "
+        INSERT INTO issue_clusters
+            (id, cluster_key, kind, title, summary, public_title, public_summary, public_visible,
+             package_name, source_package, ecosystem, severity, score, corroboration_count,
+             quarantined, promoted, representative_json, best_patch_json, best_triage_json, last_seen)
+        VALUES
+            ($1, $2, $3, $4, $5, $6, $7, $8,
+             $9, $10, $11, $12, $13, $14,
+             $15, $16, $17, $18, $19, $20)
+        ",
+            &[
+                &issue.id,
+                &issue.cluster_key,
+                &issue.kind,
+                &issue.title,
+                &issue.summary,
+                &issue.public_title,
+                &issue.public_summary,
+                &issue.public_visible,
+                &issue.package_name,
+                &issue.source_package,
+                &issue.ecosystem,
+                &issue.severity,
+                &issue.score,
+                &issue.corroboration_count,
+                &issue.quarantined,
+                &issue.promoted,
+                &issue.representative_json,
+                &issue.best_patch_json,
+                &issue.best_triage_json,
+                &parse_timestamp(&issue.last_seen)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", issue.last_seen))?,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn pg_insert_cluster_report(
+    client: &tokio_postgres::Client,
+    report: &CurrentClusterReport,
+) -> Result<()> {
+    client
+        .execute(
+            "
+        INSERT INTO cluster_reports (cluster_id, install_id, submission_id, created_at)
+        VALUES ($1, $2, $3, $4)
+        ",
+            &[
+                &report.cluster_id,
+                &report.install_id,
+                &report.submission_id,
+                &parse_timestamp(&report.created_at)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", report.created_at))?,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn pg_insert_worker_lease(
+    client: &tokio_postgres::Client,
+    lease: &CurrentWorkerLease,
+) -> Result<()> {
+    client
+        .execute(
+            "
+        INSERT INTO worker_leases (id, cluster_id, install_id, state, leased_at, expires_at, work_json)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ",
+            &[
+                &lease.id,
+                &lease.cluster_id,
+                &lease.install_id,
+                &lease.state,
+                &parse_timestamp(&lease.leased_at)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", lease.leased_at))?,
+                &parse_timestamp(&lease.expires_at)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", lease.expires_at))?,
+                &lease.work_json,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn pg_insert_patch_attempt(
+    client: &tokio_postgres::Client,
+    attempt: &CurrentPatchAttempt,
+) -> Result<()> {
+    client
+        .execute(
+            "
+        INSERT INTO patch_attempts (id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ",
+            &[
+                &attempt.id,
+                &attempt.cluster_id,
+                &attempt.lease_id,
+                &attempt.install_id,
+                &attempt.outcome,
+                &attempt.state,
+                &attempt.summary,
+                &attempt.bundle_json,
+                &parse_timestamp(&attempt.created_at)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", attempt.created_at))?,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn pg_insert_evidence_request(
+    client: &tokio_postgres::Client,
+    request: &CurrentEvidenceRequest,
+) -> Result<()> {
+    client
+        .execute(
+            "
+        INSERT INTO evidence_requests
+            (id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json)
+        VALUES
+            ($1, $2, $3, $4, $5, $6, $7)
+        ",
+            &[
+                &request.id,
+                &request.issue_id,
+                &request.requested_by_install_id,
+                &request.reason,
+                &request.requested_fields_json,
+                &parse_timestamp(&request.requested_at)
+                    .ok_or_else(|| anyhow!("invalid timestamp {}", request.requested_at))?,
+                &request.response_json,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+// ---- SQLite -----------------------------------------------------------
+
+fn sqlite_json_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    serde_json::from_str(&row.get::<_, String>(index)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn sqlite_json_column_opt(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<Value>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|raw| serde_json::from_str::<Value>(&raw))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn sqlite_issue_cluster(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentIssueCluster> {
+    Ok(CurrentIssueCluster {
+        id: row.get(0)?,
+        cluster_key: row.get(1)?,
+        kind: row.get(2)?,
+        title: row.get(3)?,
+        summary: row.get(4)?,
+        public_title: row.get(5)?,
+        public_summary: row.get(6)?,
+        public_visible: row.get::<_, i64>(7)? != 0,
+        package_name: row.get(8)?,
+        source_package: row.get(9)?,
+        ecosystem: row.get(10)?,
+        severity: row.get(11)?,
+        score: row.get(12)?,
+        corroboration_count: row.get(13)?,
+        quarantined: row.get::<_, i64>(14)? != 0,
+        promoted: row.get::<_, i64>(15)? != 0,
+        representative_json: sqlite_json_column(row, 16)?,
+        best_patch_json: sqlite_json_column_opt(row, 17)?,
+        best_triage_json: sqlite_json_column_opt(row, 18)?,
+        last_seen: row.get(19)?,
+    })
+}
+
+fn sqlite_worker_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentWorkerLease> {
+    Ok(CurrentWorkerLease {
+        id: row.get(0)?,
+        cluster_id: row.get(1)?,
+        install_id: row.get(2)?,
+        state: row.get(3)?,
+        leased_at: row.get(4)?,
+        expires_at: row.get(5)?,
+        work_json: sqlite_json_column(row, 6)?,
+    })
+}
+
+fn sqlite_evidence_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentEvidenceRequest> {
+    Ok(CurrentEvidenceRequest {
+        id: row.get(0)?,
+        issue_id: row.get(1)?,
+        requested_by_install_id: row.get(2)?,
+        reason: row.get(3)?,
+        requested_fields_json: sqlite_json_column(row, 4)?,
+        requested_at: row.get(5)?,
+        response_json: sqlite_json_column_opt(row, 6)?,
+    })
+}
+
+fn sqlite_patch_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentPatchAttempt> {
+    Ok(CurrentPatchAttempt {
+        id: row.get(0)?,
+        cluster_id: row.get(1)?,
+        lease_id: row.get(2)?,
+        install_id: row.get(3)?,
+        outcome: row.get(4)?,
+        state: row.get(5)?,
+        summary: row.get(6)?,
+        bundle_json: sqlite_json_column_opt(row, 7)?.unwrap_or(Value::Null),
+        created_at: row.get(8)?,
+    })
+}
+
+fn sqlite_keyset_batch<T>(
+    connection: &Connection,
+    columns: &str,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = connection.prepare(&format!(
+        "SELECT {columns} FROM {table} WHERE (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2"
+    ))?;
+    let rows = stmt
+        .query_map(params![after, limit as i64], |row| map(row))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn sqlite_row_by_id<T>(
+    connection: &Connection,
+    columns: &str,
+    table: &str,
+    id: &str,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    let mut stmt = connection.prepare(&format!("SELECT {columns} FROM {table} WHERE id = ?1"))?;
+    let row = stmt.query_row([id], |row| map(row)).optional()?;
+    Ok(row)
+}
+
+fn sqlite_issue_clusters_batch(
+    connection: &Connection,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CurrentIssueCluster>> {
+    sqlite_keyset_batch(
+        connection,
+        ISSUE_CLUSTER_COLUMNS,
+        table,
+        after,
+        limit,
+        sqlite_issue_cluster,
+    )
+}
+
+fn sqlite_patch_attempts_batch(
+    connection: &Connection,
+    table: &str,
+    after: Option<&str>,
+    limit: usize,
+    with_bundle: bool,
+) -> Result<Vec<CurrentPatchAttempt>> {
+    let columns = patch_attempt_columns(with_bundle, "NULL");
+    sqlite_keyset_batch(
+        connection,
+        &columns,
+        table,
+        after,
+        limit,
+        sqlite_patch_attempt,
+    )
+}
+
+fn sqlite_cluster_reports_batch(
+    connection: &Connection,
+    after: Option<&(String, String)>,
+    limit: usize,
+) -> Result<Vec<CurrentClusterReport>> {
+    let (after_cluster, after_install) = match after {
+        Some((cluster, install)) => (Some(cluster.as_str()), Some(install.as_str())),
+        None => (None, None),
+    };
+    let mut stmt = connection.prepare(
+        "
+        SELECT cluster_id, install_id, submission_id, created_at
+        FROM cluster_reports
+        WHERE (?1 IS NULL OR (cluster_id, install_id) > (?1, ?2))
+        ORDER BY cluster_id, install_id
+        LIMIT ?3
+        ",
+    )?;
+    let rows = stmt
+        .query_map(params![after_cluster, after_install, limit as i64], |row| {
+            Ok(CurrentClusterReport {
+                cluster_id: row.get(0)?,
+                install_id: row.get(1)?,
+                submission_id: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn recluster_sqlite(
+    path: &Path,
+    quarantine_corroboration_threshold: i64,
+    batch_rows: usize,
+) -> Result<()> {
+    let mut connection = sqlite_connection(path)?;
+    // Rejected: one `query("SELECT ... FROM <table>")` per table, which
+    // materialised every table, JSON included, before the first row was looked
+    // at. Keyset batches keep one batch resident.
+    let mut grouping = ClusterGrouping::new();
+    let mut after: Option<String> = None;
+    loop {
+        let batch = sqlite_issue_clusters_batch(
+            &connection,
+            "issue_clusters",
+            after.as_deref(),
+            batch_rows,
+        )?;
+        for row in &batch {
+            grouping.observe(row)?;
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => after = Some(last.id.clone()),
+            _ => break,
+        }
+    }
+    let Some((groups, cluster_id_map)) = grouping.finish() else {
+        return Ok(());
+    };
+
+    // cluster_reports: keyset on its primary key (cluster_id, install_id); only
+    // the merged newest-per-install map is kept, not a Vec of every report.
+    let mut reports = ClusterReportMerger::default();
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let batch = sqlite_cluster_reports_batch(&connection, after.as_ref(), batch_rows)?;
+        for report in &batch {
+            reports.observe(report.clone(), &cluster_id_map);
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => {
+                after = Some((last.cluster_id.clone(), last.install_id.clone()))
+            }
+            _ => break,
+        }
+    }
+
+    // patch_attempts: only the columns that decide the winner are read here
+    // (`bundle_json` comes back NULL); the winning documents are fetched by id
+    // afterwards. Rejected: cloning the winning attempt JSON of every cluster
+    // into a map while all attempts sat in memory.
+    let mut best_attempts = BestAttemptIds::default();
+    let mut after: Option<String> = None;
+    loop {
+        let batch = sqlite_patch_attempts_batch(
+            &connection,
+            "patch_attempts",
+            after.as_deref(),
+            batch_rows,
+            false,
+        )?;
+        for attempt in &batch {
+            best_attempts.observe(&cluster_id_map, attempt);
+        }
+        match batch.last() {
+            Some(last) if batch.len() == batch_rows => after = Some(last.id.clone()),
+            _ => break,
+        }
+    }
+    let plan = ReclusterPlan::new(groups, cluster_id_map, reports, best_attempts);
+
+    // Immediate: take the writer lock before the temp copies read the main
+    // database. A deferred transaction would start a read snapshot first, and a
+    // request committing meanwhile makes the first DELETE fail with
+    // SQLITE_BUSY_SNAPSHOT (the busy timeout cannot help).
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    write_reclustered_sqlite(&tx, plan, quarantine_corroboration_threshold, batch_rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_reclustered_sqlite(
+    tx: &Connection,
+    mut plan: ReclusterPlan,
+    quarantine_corroboration_threshold: i64,
+    batch_rows: usize,
+) -> Result<()> {
+    // Same shape as the Postgres writer: old rows go to TEMP copies first so
+    // they can be streamed back through the remapping in batches.
+    for (copy, source) in [
+        (OLD_ISSUE_CLUSTERS, "issue_clusters"),
+        (OLD_WORKER_LEASES, "worker_leases"),
+        (OLD_PATCH_ATTEMPTS, "patch_attempts"),
+        (OLD_EVIDENCE_REQUESTS, "evidence_requests"),
+    ] {
+        tx.execute_batch(&format!(
+            "CREATE TEMP TABLE {copy} AS SELECT * FROM {source};
+             CREATE UNIQUE INDEX temp.{copy}_id ON {copy} (id);"
+        ))?;
+    }
+    tx.execute("DELETE FROM patch_attempts", [])?;
+    tx.execute("DELETE FROM evidence_requests", [])?;
+    tx.execute("DELETE FROM worker_leases", [])?;
+    tx.execute("DELETE FROM cluster_reports", [])?;
+    tx.execute("DELETE FROM issue_clusters", [])?;
+
+    for group in std::mem::take(&mut plan.groups) {
+        let by_id = |id: &str| {
+            sqlite_row_by_id(
+                tx,
+                ISSUE_CLUSTER_COLUMNS,
+                OLD_ISSUE_CLUSTERS,
+                id,
+                sqlite_issue_cluster,
+            )
+        };
+        let representative = by_id(&group.representative_row_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "cluster {} vanished during recluster",
+                    group.representative_row_id
+                )
+            })?
+            .representative_json;
+        let fallback_patch = match &group.fallback_best_patch_row_id {
+            Some(id) => by_id(id)?.and_then(|row| row.best_patch_json),
+            None => None,
+        };
+        let fallback_triage = match &group.fallback_best_triage_row_id {
+            Some(id) => by_id(id)?.and_then(|row| row.best_triage_json),
+            None => None,
+        };
+        let attempt_columns = patch_attempt_columns(true, "NULL");
+        let winner = |slot: &HashMap<String, (String, String)>| -> Result<Option<Value>> {
+            let Some((_, attempt_id)) = slot.get(&group.canonical_id) else {
+                return Ok(None);
+            };
+            let row = sqlite_row_by_id(
+                tx,
+                &attempt_columns,
+                OLD_PATCH_ATTEMPTS,
+                attempt_id,
+                sqlite_patch_attempt,
+            )?;
+            Ok(row
+                .and_then(|row| remap_patch_attempt(row, &plan.cluster_id_map))
+                .map(|row| best_attempt_payload(&row)))
+        };
+        let winner_patch = winner(&plan.best_attempts.patch)?;
+        let winner_triage = winner(&plan.best_attempts.triage)?;
+        let best_patch =
+            resolve_best_attempt_json(winner_patch, fallback_patch, &group.canonical_id, "patch")?;
+        let best_triage = resolve_best_attempt_json(
+            winner_triage,
+            fallback_triage,
+            &group.canonical_id,
+            "triage",
+        )?;
+        let issue = assemble_reclustered_cluster(
+            group,
+            representative,
+            &plan,
+            quarantine_corroboration_threshold,
+            best_patch,
+            best_triage,
+        );
+        sqlite_insert_issue_cluster(tx, &issue)?;
+    }
+    for report in &plan.cluster_reports {
+        tx.execute(
+            "
+            INSERT INTO cluster_reports (cluster_id, install_id, submission_id, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ",
+            params![
+                report.cluster_id,
+                report.install_id,
+                report.submission_id,
+                report.created_at
+            ],
+        )?;
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch = sqlite_keyset_batch(
+            tx,
+            WORKER_LEASE_COLUMNS,
+            OLD_WORKER_LEASES,
+            after.as_deref(),
+            batch_rows,
+            sqlite_worker_lease,
+        )?;
+        let batch_len = batch.len();
+        after = batch.last().map(|lease| lease.id.clone());
+        for lease in batch {
+            let Some(lease) = remap_worker_lease(lease, &plan.cluster_id_map) else {
+                continue;
+            };
+            tx.execute(
+                "
+                INSERT INTO worker_leases (id, cluster_id, install_id, state, leased_at, expires_at, work_json)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ",
+                params![
+                    lease.id,
+                    lease.cluster_id,
+                    lease.install_id,
+                    lease.state,
+                    lease.leased_at,
+                    lease.expires_at,
+                    serde_json::to_string(&lease.work_json)?,
+                ],
+            )?;
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch = sqlite_patch_attempts_batch(
+            tx,
+            OLD_PATCH_ATTEMPTS,
+            after.as_deref(),
+            batch_rows,
+            true,
+        )?;
+        let batch_len = batch.len();
+        after = batch.last().map(|attempt| attempt.id.clone());
+        for attempt in batch {
+            let Some(attempt) = remap_patch_attempt(attempt, &plan.cluster_id_map) else {
+                continue;
+            };
+            tx.execute(
+                "
+                INSERT INTO patch_attempts (id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ",
+                params![
+                    attempt.id,
+                    attempt.cluster_id,
+                    attempt.lease_id,
+                    attempt.install_id,
+                    attempt.outcome,
+                    attempt.state,
+                    attempt.summary,
+                    serde_json::to_string(&attempt.bundle_json)?,
+                    attempt.created_at,
+                ],
+            )?;
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    // Streamed back out of the temp copy in id batches, remapped and inserted one
+    // batch at a time. Rejected: holding the remapped `Vec` (a second full copy
+    // of the table) for the whole insert loop.
+    let mut after: Option<String> = None;
+    loop {
+        let batch = sqlite_keyset_batch(
+            tx,
+            EVIDENCE_REQUEST_COLUMNS,
+            OLD_EVIDENCE_REQUESTS,
+            after.as_deref(),
+            batch_rows,
+            sqlite_evidence_request,
+        )?;
+        let batch_len = batch.len();
+        after = batch.last().map(|request| request.id.clone());
+        for request in batch {
+            let Some(request) = remap_evidence_request(request, &plan.cluster_id_map) else {
+                continue;
+            };
+            tx.execute(
+                "
+                INSERT INTO evidence_requests
+                    (id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json)
+                VALUES
+                    (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ",
+                params![
+                    request.id,
+                    request.issue_id,
+                    request.requested_by_install_id,
+                    request.reason,
+                    serde_json::to_string(&request.requested_fields_json)?,
+                    request.requested_at,
+                    request
+                        .response_json
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                ],
+            )?;
+        }
+        if batch_len < batch_rows {
+            break;
+        }
+    }
+    for copy in [
+        OLD_ISSUE_CLUSTERS,
+        OLD_WORKER_LEASES,
+        OLD_PATCH_ATTEMPTS,
+        OLD_EVIDENCE_REQUESTS,
+    ] {
+        tx.execute_batch(&format!("DROP TABLE temp.{copy}"))?;
+    }
+    Ok(())
+}
+
+fn sqlite_insert_issue_cluster(tx: &Connection, issue: &CurrentIssueCluster) -> Result<()> {
+    tx.execute(
+        "
+        INSERT INTO issue_clusters
+            (id, cluster_key, kind, title, summary, public_title, public_summary, public_visible,
+             package_name, source_package, ecosystem, severity, score, corroboration_count,
+             quarantined, promoted, representative_json, best_patch_json, best_triage_json, last_seen)
+        VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             ?9, ?10, ?11, ?12, ?13, ?14,
+             ?15, ?16, ?17, ?18, ?19, ?20)
+        ",
+        params![
+            issue.id,
+            issue.cluster_key,
+            issue.kind,
+            issue.title,
+            issue.summary,
+            issue.public_title,
+            issue.public_summary,
+            issue.public_visible,
+            issue.package_name,
+            issue.source_package,
+            issue.ecosystem,
+            issue.severity,
+            issue.score,
+            issue.corroboration_count,
+            issue.quarantined,
+            issue.promoted,
+            serde_json::to_string(&issue.representative_json)?,
+            issue.best_patch_json.as_ref().map(serde_json::to_string).transpose()?,
+            issue.best_triage_json.as_ref().map(serde_json::to_string).transpose()?,
+            issue.last_seen,
+        ],
+    )?;
+    Ok(())
+}
+
+/// In-memory reference for the streaming path above, built from the same
+/// blocks; tests compare the database result with it.
+#[cfg(test)]
+fn recluster_issue_state(
+    state: CurrentIssueState,
+    quarantine_corroboration_threshold: i64,
+) -> Result<Option<CurrentIssueState>> {
+    let mut grouping = ClusterGrouping::new();
+    for row in &state.issue_clusters {
+        grouping.observe(row)?;
+    }
+    let Some((groups, cluster_id_map)) = grouping.finish() else {
+        return Ok(None);
+    };
+    let mut reports = ClusterReportMerger::default();
+    for report in state.cluster_reports {
+        reports.observe(report, &cluster_id_map);
+    }
     let worker_leases = state
         .worker_leases
         .into_iter()
-        .filter_map(|lease| {
-            cluster_id_map
-                .get(&lease.cluster_id)
-                .map(|cluster_id| CurrentWorkerLease {
-                    id: lease.id.clone(),
-                    cluster_id: cluster_id.clone(),
-                    install_id: lease.install_id,
-                    state: lease.state,
-                    leased_at: lease.leased_at,
-                    expires_at: lease.expires_at,
-                    work_json: rewrite_work_lease_json(lease.work_json, cluster_id, &lease.id),
-                })
-        })
+        .filter_map(|lease| remap_worker_lease(lease, &cluster_id_map))
         .collect::<Vec<_>>();
-
     let patch_attempts = state
         .patch_attempts
         .into_iter()
-        .filter_map(|attempt| {
-            cluster_id_map
-                .get(&attempt.cluster_id)
-                .map(|cluster_id| CurrentPatchAttempt {
-                    id: attempt.id,
-                    cluster_id: cluster_id.clone(),
-                    lease_id: attempt.lease_id.clone(),
-                    install_id: attempt.install_id,
-                    outcome: attempt.outcome,
-                    state: attempt.state,
-                    summary: attempt.summary,
-                    bundle_json: rewrite_worker_result_json(
-                        attempt.bundle_json,
-                        cluster_id,
-                        attempt.lease_id.as_deref(),
-                    ),
-                    created_at: attempt.created_at,
-                })
-        })
+        .filter_map(|attempt| remap_patch_attempt(attempt, &cluster_id_map))
         .collect::<Vec<_>>();
-
     let evidence_requests = state
         .evidence_requests
         .into_iter()
-        .filter_map(|request| {
-            cluster_id_map
-                .get(&request.issue_id)
-                .map(|issue_id| CurrentEvidenceRequest {
-                    id: request.id,
-                    issue_id: issue_id.clone(),
-                    requested_by_install_id: request.requested_by_install_id,
-                    reason: request.reason,
-                    requested_fields_json: request.requested_fields_json,
-                    requested_at: request.requested_at,
-                    response_json: request.response_json,
-                })
-        })
+        .filter_map(|request| remap_evidence_request(request, &cluster_id_map))
         .collect::<Vec<_>>();
-
-    let mut issue_counts = HashMap::<String, i64>::new();
-    for report in &cluster_reports {
-        *issue_counts.entry(report.cluster_id.clone()).or_default() += 1;
-    }
-
-    let mut patch_attempt_best = HashMap::<String, (&str, Value)>::new();
-    let mut triage_attempt_best = HashMap::<String, (&str, Value)>::new();
+    let mut best_attempts = BestAttemptIds::default();
     for attempt in &patch_attempts {
-        if attempt.state != "ready" {
-            continue;
-        }
-        let payload = attempt
-            .bundle_json
-            .get("attempt")
-            .cloned()
-            .unwrap_or_else(|| {
-                json!({
-                    "cluster_id": attempt.cluster_id,
-                    "install_id": attempt.install_id,
-                    "outcome": attempt.outcome,
-                    "state": attempt.state,
-                    "summary": attempt.summary,
-                    "bundle_path": Value::Null,
-                    "output_path": Value::Null,
-                    "validation_status": Value::Null,
-                    "details": {},
-                    "created_at": attempt.created_at,
-                })
-            });
-        if attempt.outcome == "patch" {
-            patch_attempt_best
-                .entry(attempt.cluster_id.clone())
-                .and_modify(|existing| {
-                    if attempt.created_at.as_str() > existing.0 {
-                        *existing = (attempt.created_at.as_str(), payload.clone());
-                    }
-                })
-                .or_insert((attempt.created_at.as_str(), payload.clone()));
-        }
-        if attempt.outcome == "triage" {
-            triage_attempt_best
-                .entry(attempt.cluster_id.clone())
-                .and_modify(|existing| {
-                    if attempt.created_at.as_str() > existing.0 {
-                        *existing = (attempt.created_at.as_str(), payload.clone());
-                    }
-                })
-                .or_insert((attempt.created_at.as_str(), payload));
-        }
+        best_attempts.observe(&cluster_id_map, attempt);
     }
-
-    for issue in &mut issue_clusters {
-        issue.corroboration_count = *issue_counts.get(&issue.id).unwrap_or(&0);
-        issue.promoted =
-            issue.promoted || issue.corroboration_count >= quarantine_corroboration_threshold;
-        issue.quarantined = !issue.promoted;
-        if let Some((_, best_patch)) = patch_attempt_best.get(&issue.id) {
-            issue.best_patch_json = Some(best_patch.clone());
-        } else if let Some(best_patch) = issue.best_patch_json.clone() {
-            let best_patch = rewrite_patch_attempt_json(best_patch, &issue.id);
-            if let Ok(attempt) = serde_json::from_value::<PatchAttempt>(best_patch) {
-                let attempt = canonicalize_patch_attempt(attempt);
-                if attempt.state == "ready" && attempt.outcome == "patch" {
-                    issue.best_patch_json = Some(serde_json::to_value(attempt)?);
-                } else {
-                    issue.best_patch_json = None;
-                }
-            } else {
-                issue.best_patch_json = None;
-            }
-        }
-        if let Some((_, best_triage)) = triage_attempt_best.get(&issue.id) {
-            issue.best_triage_json = Some(best_triage.clone());
-        } else if let Some(best_triage) = issue.best_triage_json.clone() {
-            let best_triage = rewrite_patch_attempt_json(best_triage, &issue.id);
-            if let Ok(attempt) = serde_json::from_value::<PatchAttempt>(best_triage) {
-                let attempt = canonicalize_patch_attempt(attempt);
-                if attempt.state == "ready" && attempt.outcome == "triage" {
-                    issue.best_triage_json = Some(serde_json::to_value(attempt)?);
-                } else {
-                    issue.best_triage_json = None;
-                }
-            } else {
-                issue.best_triage_json = None;
-            }
-        }
+    let plan = ReclusterPlan::new(Vec::new(), cluster_id_map, reports, best_attempts);
+    let old_rows = state
+        .issue_clusters
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let attempts_by_id = patch_attempts
+        .iter()
+        .map(|attempt| (attempt.id.as_str(), attempt))
+        .collect::<HashMap<_, _>>();
+    let mut issue_clusters = Vec::new();
+    for group in groups {
+        let representative = old_rows[group.representative_row_id.as_str()]
+            .representative_json
+            .clone();
+        let fallback_patch = group
+            .fallback_best_patch_row_id
+            .as_deref()
+            .and_then(|id| old_rows[id].best_patch_json.clone());
+        let fallback_triage = group
+            .fallback_best_triage_row_id
+            .as_deref()
+            .and_then(|id| old_rows[id].best_triage_json.clone());
+        let winner = |slot: &HashMap<String, (String, String)>| {
+            slot.get(&group.canonical_id)
+                .map(|(_, id)| best_attempt_payload(attempts_by_id[id.as_str()]))
+        };
+        let best_patch = resolve_best_attempt_json(
+            winner(&plan.best_attempts.patch),
+            fallback_patch,
+            &group.canonical_id,
+            "patch",
+        )?;
+        let best_triage = resolve_best_attempt_json(
+            winner(&plan.best_attempts.triage),
+            fallback_triage,
+            &group.canonical_id,
+            "triage",
+        )?;
+        issue_clusters.push(assemble_reclustered_cluster(
+            group,
+            representative,
+            &plan,
+            quarantine_corroboration_threshold,
+            best_patch,
+            best_triage,
+        ));
     }
-
     Ok(Some(CurrentIssueState {
         issue_clusters,
-        cluster_reports,
+        cluster_reports: plan.cluster_reports,
         worker_leases,
         patch_attempts,
         evidence_requests,
     }))
-}
-
-async fn write_reclustered_issue_state(db: &ServerDb, state: &CurrentIssueState) -> Result<()> {
-    match db {
-        ServerDb::Postgres(client) => {
-            client.batch_execute("BEGIN").await?;
-            let result = async {
-                client.execute("DELETE FROM patch_attempts", &[]).await?;
-                client.execute("DELETE FROM evidence_requests", &[]).await?;
-                client.execute("DELETE FROM worker_leases", &[]).await?;
-                client.execute("DELETE FROM cluster_reports", &[]).await?;
-                client.execute("DELETE FROM issue_clusters", &[]).await?;
-
-                for issue in &state.issue_clusters {
-                    client
-                        .execute(
-                            "
-                        INSERT INTO issue_clusters
-                            (id, cluster_key, kind, title, summary, public_title, public_summary, public_visible,
-                             package_name, source_package, ecosystem, severity, score, corroboration_count,
-                             quarantined, promoted, representative_json, best_patch_json, best_triage_json, last_seen)
-                        VALUES
-                            ($1, $2, $3, $4, $5, $6, $7, $8,
-                             $9, $10, $11, $12, $13, $14,
-                             $15, $16, $17, $18, $19, $20)
-                        ",
-                            &[
-                                &issue.id,
-                                &issue.cluster_key,
-                                &issue.kind,
-                                &issue.title,
-                                &issue.summary,
-                                &issue.public_title,
-                                &issue.public_summary,
-                                &issue.public_visible,
-                                &issue.package_name,
-                                &issue.source_package,
-                                &issue.ecosystem,
-                                &issue.severity,
-                                &issue.score,
-                                &issue.corroboration_count,
-                                &issue.quarantined,
-                                &issue.promoted,
-                                &issue.representative_json,
-                                &issue.best_patch_json,
-                                &issue.best_triage_json,
-                                &parse_timestamp(&issue.last_seen)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", issue.last_seen))?,
-                            ],
-                        )
-                        .await?;
-                }
-                for report in &state.cluster_reports {
-                    client
-                        .execute(
-                            "
-                        INSERT INTO cluster_reports (cluster_id, install_id, submission_id, created_at)
-                        VALUES ($1, $2, $3, $4)
-                        ",
-                            &[
-                                &report.cluster_id,
-                                &report.install_id,
-                                &report.submission_id,
-                                &parse_timestamp(&report.created_at)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", report.created_at))?,
-                            ],
-                        )
-                        .await?;
-                }
-                for lease in &state.worker_leases {
-                    client
-                        .execute(
-                            "
-                        INSERT INTO worker_leases (id, cluster_id, install_id, state, leased_at, expires_at, work_json)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7)
-                        ",
-                            &[
-                                &lease.id,
-                                &lease.cluster_id,
-                                &lease.install_id,
-                                &lease.state,
-                                &parse_timestamp(&lease.leased_at)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", lease.leased_at))?,
-                                &parse_timestamp(&lease.expires_at)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", lease.expires_at))?,
-                                &lease.work_json,
-                            ],
-                        )
-                        .await?;
-                }
-                for attempt in &state.patch_attempts {
-                    client
-                        .execute(
-                            "
-                        INSERT INTO patch_attempts (id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                        ",
-                            &[
-                                &attempt.id,
-                                &attempt.cluster_id,
-                                &attempt.lease_id,
-                                &attempt.install_id,
-                                &attempt.outcome,
-                                &attempt.state,
-                                &attempt.summary,
-                                &attempt.bundle_json,
-                                &parse_timestamp(&attempt.created_at)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", attempt.created_at))?,
-                            ],
-                        )
-                        .await?;
-                }
-                for request in &state.evidence_requests {
-                    client
-                        .execute(
-                            "
-                        INSERT INTO evidence_requests
-                            (id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json)
-                        VALUES
-                            ($1, $2, $3, $4, $5, $6, $7)
-                        ",
-                            &[
-                                &request.id,
-                                &request.issue_id,
-                                &request.requested_by_install_id,
-                                &request.reason,
-                                &request.requested_fields_json,
-                                &parse_timestamp(&request.requested_at)
-                                    .ok_or_else(|| anyhow!("invalid timestamp {}", request.requested_at))?,
-                                &request.response_json,
-                            ],
-                        )
-                        .await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    client.batch_execute("COMMIT").await?;
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    Err(error)
-                }
-            }
-        }
-        ServerDb::Sqlite(path) => {
-            let mut connection = sqlite_connection(path)?;
-            let tx = connection.transaction()?;
-            tx.execute("DELETE FROM patch_attempts", [])?;
-            tx.execute("DELETE FROM evidence_requests", [])?;
-            tx.execute("DELETE FROM worker_leases", [])?;
-            tx.execute("DELETE FROM cluster_reports", [])?;
-            tx.execute("DELETE FROM issue_clusters", [])?;
-
-            for issue in &state.issue_clusters {
-                tx.execute(
-                    "
-                    INSERT INTO issue_clusters
-                        (id, cluster_key, kind, title, summary, public_title, public_summary, public_visible,
-                         package_name, source_package, ecosystem, severity, score, corroboration_count,
-                         quarantined, promoted, representative_json, best_patch_json, best_triage_json, last_seen)
-                    VALUES
-                        (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                         ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20)
-                    ",
-                    params![
-                        issue.id,
-                        issue.cluster_key,
-                        issue.kind,
-                        issue.title,
-                        issue.summary,
-                        issue.public_title,
-                        issue.public_summary,
-                        issue.public_visible,
-                        issue.package_name,
-                        issue.source_package,
-                        issue.ecosystem,
-                        issue.severity,
-                        issue.score,
-                        issue.corroboration_count,
-                        issue.quarantined,
-                        issue.promoted,
-                        serde_json::to_string(&issue.representative_json)?,
-                        issue.best_patch_json
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
-                        issue.best_triage_json
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
-                        issue.last_seen,
-                    ],
-                )?;
-            }
-            for report in &state.cluster_reports {
-                tx.execute(
-                    "
-                    INSERT INTO cluster_reports (cluster_id, install_id, submission_id, created_at)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ",
-                    params![
-                        report.cluster_id,
-                        report.install_id,
-                        report.submission_id,
-                        report.created_at
-                    ],
-                )?;
-            }
-            for lease in &state.worker_leases {
-                tx.execute(
-                    "
-                    INSERT INTO worker_leases (id, cluster_id, install_id, state, leased_at, expires_at, work_json)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    ",
-                    params![
-                        lease.id,
-                        lease.cluster_id,
-                        lease.install_id,
-                        lease.state,
-                        lease.leased_at,
-                        lease.expires_at,
-                        serde_json::to_string(&lease.work_json)?,
-                    ],
-                )?;
-            }
-            for attempt in &state.patch_attempts {
-                tx.execute(
-                    "
-                    INSERT INTO patch_attempts (id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                    ",
-                    params![
-                        attempt.id,
-                        attempt.cluster_id,
-                        attempt.lease_id,
-                        attempt.install_id,
-                        attempt.outcome,
-                        attempt.state,
-                        attempt.summary,
-                        serde_json::to_string(&attempt.bundle_json)?,
-                        attempt.created_at,
-                    ],
-                )?;
-            }
-            for request in &state.evidence_requests {
-                tx.execute(
-                    "
-                    INSERT INTO evidence_requests
-                        (id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json)
-                    VALUES
-                        (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    ",
-                    params![
-                        request.id,
-                        request.issue_id,
-                        request.requested_by_install_id,
-                        request.reason,
-                        serde_json::to_string(&request.requested_fields_json)?,
-                        request.requested_at,
-                        request
-                            .response_json
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?,
-                    ],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -4214,6 +5069,7 @@ struct MigratedRateEvent {
     created_at: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct CurrentIssueState {
     issue_clusters: Vec<CurrentIssueCluster>,
@@ -4322,12 +5178,17 @@ struct CurrentClusterAccumulator {
     ecosystem: Option<String>,
     severity: Option<String>,
     score: i64,
-    representative_json: Value,
+    /// Id of the stored cluster row whose `representative_json` this group
+    /// keeps. The JSON itself is fetched when the group is written, so the
+    /// grouping pass never holds a document per cluster.
+    representative_row_id: String,
     last_seen: String,
     any_promoted: bool,
-    fallback_best_patch_json: Option<Value>,
+    /// Ids of the stored rows whose `best_patch_json` / `best_triage_json` are
+    /// the group's fallback best attempts (used when no attempt wins).
+    fallback_best_patch_row_id: Option<String>,
     fallback_best_patch_seen_at: Option<String>,
-    fallback_best_triage_json: Option<Value>,
+    fallback_best_triage_row_id: Option<String>,
     fallback_best_triage_seen_at: Option<String>,
 }
 
@@ -4456,15 +5317,15 @@ impl CurrentClusterAccumulator {
             ecosystem: row.ecosystem.clone(),
             severity: row.severity.clone(),
             score: row.score,
-            representative_json: row.representative_json.clone(),
+            representative_row_id: row.id.clone(),
             last_seen: row.last_seen.clone(),
             any_promoted: row.promoted,
-            fallback_best_patch_json: row.best_patch_json.clone(),
+            fallback_best_patch_row_id: row.best_patch_json.as_ref().map(|_| row.id.clone()),
             fallback_best_patch_seen_at: row
                 .best_patch_json
                 .as_ref()
                 .map(|_| row.last_seen.clone()),
-            fallback_best_triage_json: row.best_triage_json.clone(),
+            fallback_best_triage_row_id: row.best_triage_json.as_ref().map(|_| row.id.clone()),
             fallback_best_triage_seen_at: row
                 .best_triage_json
                 .as_ref()
@@ -4526,7 +5387,7 @@ impl CurrentClusterAccumulator {
                 .map(|current| row.last_seen.as_str() >= current)
                 .unwrap_or(true)
         {
-            self.fallback_best_patch_json = row.best_patch_json.clone();
+            self.fallback_best_patch_row_id = Some(row.id.clone());
             self.fallback_best_patch_seen_at = Some(row.last_seen.clone());
         }
         if row.best_triage_json.is_some()
@@ -4536,7 +5397,7 @@ impl CurrentClusterAccumulator {
                 .map(|current| row.last_seen.as_str() >= current)
                 .unwrap_or(true)
         {
-            self.fallback_best_triage_json = row.best_triage_json.clone();
+            self.fallback_best_triage_row_id = Some(row.id.clone());
             self.fallback_best_triage_seen_at = Some(row.last_seen.clone());
         }
         if replace_representative {
@@ -4546,7 +5407,7 @@ impl CurrentClusterAccumulator {
             self.public_title = public_fields.title.clone();
             self.public_summary = public_fields.summary.clone();
             self.package_name = package_name.or_else(|| row.package_name.clone());
-            self.representative_json = row.representative_json.clone();
+            self.representative_row_id = row.id.clone();
             self.last_seen = row.last_seen.clone();
         } else {
             self.last_seen = self.last_seen.clone().max(row.last_seen.clone());
@@ -25209,5 +26070,736 @@ mod tests {
         let error = reject_incompatible_client(&request).unwrap_err();
         assert_eq!(error.status, StatusCode::UPGRADE_REQUIRED);
         assert!(error.message.contains("Upgrade fixer"));
+    }
+
+    // ---- startup-maintenance fixture -------------------------------------
+
+    /// Deterministic text source so fixtures are reproducible byte for byte.
+    struct FixtureRng(u64);
+
+    impl FixtureRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn words(&mut self, target_bytes: usize) -> String {
+            const WORDS: [&str; 24] = [
+                "kernel", "futex", "wait", "stack", "frame", "symbol", "libc", "mutex", "thread",
+                "poll", "epoll", "read", "write", "sched", "idle", "cpu", "trace", "flip", "drm",
+                "atomic", "commit", "diff", "hunk", "context",
+            ];
+            let mut out = String::with_capacity(target_bytes + 16);
+            while out.len() < target_bytes {
+                out.push_str(WORDS[self.next() as usize % WORDS.len()]);
+                if self.next() % 7 == 0 {
+                    out.push_str(&format!("_{:x}", self.next() % 65536));
+                }
+                out.push(if self.next() % 11 == 0 { '\n' } else { ' ' });
+            }
+            out
+        }
+    }
+
+    /// A nested attempt `details` document of roughly `target_bytes` of JSON
+    /// text, shaped like a real worker result: prompt, response, a diff,
+    /// a diagnosis tree and per-stage logs.
+    fn fixture_attempt_details(rng: &mut FixtureRng, target_bytes: usize) -> Value {
+        let chunk = target_bytes / 5;
+        json!({
+            "published_session": {
+                "prompt": rng.words(chunk),
+                "response": rng.words(chunk),
+                "diff": null,
+                "model": "fixture-model",
+                "models_used": ["fixture-model"],
+                "rate_limit_fallback_used": false,
+            },
+            "diagnosis": {
+                "profile_target": {"name": "fixture-target", "package_name": "fixture-pkg"},
+                "frames": (0..24).map(|i| json!({
+                    "index": i,
+                    "symbol": rng.words(40),
+                    "module": rng.words(24),
+                })).collect::<Vec<_>>(),
+            },
+            "stages": (0..6).map(|i| json!({
+                "stage": i,
+                "log": rng.words(chunk / 6),
+            })).collect::<Vec<_>>(),
+            "notes": rng.words(chunk),
+        })
+    }
+
+    fn fixture_shared_opportunity(
+        symbol_index: usize,
+        padding: usize,
+        rng: &mut FixtureRng,
+    ) -> Value {
+        let item = sample_hotspot(
+            "fixture-daemon",
+            "libfixture.so",
+            &format!("FixtureSymbol{symbol_index}"),
+            "fixture-pkg",
+        );
+        let mut value = serde_json::to_value(item).unwrap();
+        value["finding"]["details"]["padding"] = json!(rng.words(padding));
+        value
+    }
+
+    struct FixtureShape {
+        clusters: usize,
+        attempts: usize,
+        leases: usize,
+        submissions: usize,
+        evidence_requests: usize,
+        attempt_bytes: usize,
+        submission_bytes: usize,
+        /// Pairs of clusters stored under stale keys that now collapse onto one
+        /// key, so the maintenance has to rewrite the cluster tables.
+        duplicate_pairs: usize,
+    }
+
+    impl FixtureShape {
+        fn from_env() -> Self {
+            let read = |name: &str, default: usize| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(default)
+            };
+            Self {
+                clusters: read("FIXER_FIXTURE_CLUSTERS", 4631),
+                attempts: read("FIXER_FIXTURE_ATTEMPTS", 13218),
+                leases: read("FIXER_FIXTURE_LEASES", 6000),
+                submissions: read("FIXER_FIXTURE_SUBMISSIONS", 60266),
+                evidence_requests: read("FIXER_FIXTURE_EVIDENCE_REQUESTS", 300),
+                attempt_bytes: read("FIXER_FIXTURE_ATTEMPT_BYTES", 65_000),
+                submission_bytes: read("FIXER_FIXTURE_SUBMISSION_BYTES", 20_000),
+                duplicate_pairs: read("FIXER_FIXTURE_DUPLICATE_PAIRS", 0),
+            }
+        }
+    }
+
+    /// Rows for one fixture, produced lazily so the generator itself stays
+    /// small however large the shape is.
+    fn fixture_cluster(
+        index: usize,
+        shape: &FixtureShape,
+        rng: &mut FixtureRng,
+    ) -> CurrentIssueCluster {
+        // Duplicate pairs: clusters 2k and 2k+1 (k < duplicate_pairs) describe
+        // the same opportunity but are stored under different, stale keys.
+        let symbol_index = if index < shape.duplicate_pairs * 2 {
+            index / 2
+        } else {
+            index
+        };
+        let representative = fixture_shared_opportunity(symbol_index, 4_000, rng);
+        let item: SharedOpportunity = serde_json::from_value(representative.clone()).unwrap();
+        let public = build_public_issue_fields(&item);
+        let cluster_key = if index < shape.duplicate_pairs * 2 {
+            hash_text(format!("stale-{index}"))
+        } else {
+            cluster_key_for(&item)
+        };
+        let has_best = index % 3 == 0;
+        let best = |outcome: &str, rng: &mut FixtureRng| {
+            json!({
+                "cluster_id": format!("cluster-{index:05}"),
+                "install_id": "install-0",
+                "outcome": outcome,
+                "state": "ready",
+                "summary": "stored best",
+                "bundle_path": null,
+                "output_path": null,
+                "validation_status": null,
+                "details": {"notes": rng.words(3_000)},
+                "created_at": "2026-05-01T00:00:00Z",
+            })
+        };
+        CurrentIssueCluster {
+            id: format!("cluster-{index:05}"),
+            cluster_key,
+            kind: item.opportunity.kind.clone(),
+            title: item.opportunity.title.clone(),
+            summary: item.opportunity.summary.clone(),
+            public_title: public.title,
+            public_summary: public.summary,
+            public_visible: public.visible,
+            package_name: item.finding.package_name.clone(),
+            source_package: item.finding.package_name.clone(),
+            ecosystem: None,
+            severity: Some("medium".to_string()),
+            score: 50 + (index % 40) as i64,
+            corroboration_count: 1 + (index % 4) as i64,
+            quarantined: false,
+            promoted: true,
+            representative_json: representative,
+            best_patch_json: has_best.then(|| best("patch", rng)),
+            best_triage_json: (index % 5 == 0).then(|| best("triage", rng)),
+            last_seen: format!("2026-05-{:02}T10:00:00Z", 1 + index % 28),
+        }
+    }
+
+    fn fixture_attempt(
+        index: usize,
+        shape: &FixtureShape,
+        rng: &mut FixtureRng,
+    ) -> CurrentPatchAttempt {
+        let cluster_id = format!("cluster-{:05}", (index * 7) % shape.clusters);
+        // Mostly clean report/triage rows; every 9th row carries text the
+        // canonicaliser rewrites, every 13th claims "patch" without a diff.
+        let (outcome, summary) = match index % 13 {
+            0 => ("patch", "claims a patch but has no diff".to_string()),
+            _ if index % 9 == 0 => (
+                "report",
+                "kworker/u33:3+i915_flip a unknown wait".to_string(),
+            ),
+            _ if index % 4 == 0 => ("triage", "triage handoff".to_string()),
+            _ => ("report", "clean report".to_string()),
+        };
+        let lease_id = (index % 2 == 0 && shape.leases > 0)
+            .then(|| format!("lease-{:05}", index % shape.leases));
+        let created_at = format!(
+            "2026-05-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+            1 + index % 28,
+            index % 24,
+            (index / 24) % 60,
+            (index / 1440) % 60,
+            index % 1_000_000
+        );
+        let envelope = WorkerResultEnvelope {
+            lease_id: lease_id
+                .clone()
+                .unwrap_or_else(|| format!("lease-none-{index}")),
+            attempt: PatchAttempt {
+                cluster_id: cluster_id.clone(),
+                install_id: "install-0".to_string(),
+                outcome: outcome.to_string(),
+                state: "ready".to_string(),
+                summary: summary.clone(),
+                bundle_path: None,
+                output_path: None,
+                validation_status: None,
+                details: fixture_attempt_details(rng, shape.attempt_bytes),
+                created_at: created_at.clone(),
+            },
+            impossible_reason: None,
+            evidence_request: None,
+        };
+        CurrentPatchAttempt {
+            id: format!("attempt-{index:06}"),
+            cluster_id,
+            lease_id,
+            install_id: "install-0".to_string(),
+            outcome: outcome.to_string(),
+            state: "ready".to_string(),
+            summary,
+            bundle_json: serde_json::to_value(envelope).unwrap(),
+            created_at,
+        }
+    }
+
+    fn fixture_lease(
+        index: usize,
+        shape: &FixtureShape,
+        rng: &mut FixtureRng,
+    ) -> CurrentWorkerLease {
+        let cluster_id = format!("cluster-{:05}", (index * 5) % shape.clusters);
+        CurrentWorkerLease {
+            id: format!("lease-{index:05}"),
+            cluster_id: cluster_id.clone(),
+            install_id: "install-0".to_string(),
+            state: "completed".to_string(),
+            leased_at: "2026-05-01T00:00:00Z".to_string(),
+            expires_at: "2026-05-01T01:00:00Z".to_string(),
+            work_json: json!({
+                "lease_id": format!("lease-{index:05}"),
+                "issue": {
+                    "id": cluster_id,
+                    "best_patch": {"cluster_id": cluster_id, "details": {"notes": rng.words(2_000)}},
+                    "representative": rng.words(shape.attempt_bytes * 8 / 10),
+                },
+            }),
+        }
+    }
+
+    /// The SQLite path compares stored text with `serde_json::to_string(&envelope)`,
+    /// so rows that are already canonical must be stored in that exact form.
+    fn fixture_sqlite_envelope_text(bundle: &Value) -> String {
+        let envelope: WorkerResultEnvelope = serde_json::from_value(bundle.clone()).unwrap();
+        serde_json::to_string(&envelope).unwrap()
+    }
+
+    /// Fills a (new or schema-only) SQLite database with the fixture rows.
+    fn populate_fixture_sqlite(path: &Path, shape: &FixtureShape, rng: &mut FixtureRng) {
+        let db = ServerDb::Sqlite(path.to_path_buf());
+        test_runtime()
+            .block_on(init_db(&db, &FixerConfig::default()))
+            .unwrap();
+        let mut connection = sqlite_connection(path).unwrap();
+        let tx = connection.transaction().unwrap();
+        insert_test_install(&tx, "install-0", "2026-05-01T00:00:00Z");
+        for index in 0..shape.submissions {
+            tx.execute(
+                    "INSERT INTO submissions (id, install_id, content_hash, payload_hash, received_at, remote_addr, quarantined, bundle_json) VALUES (?1, 'install-0', ?2, ?2, '2026-05-01T00:00:00Z', NULL, 0, ?3)",
+                    params![format!("submission-{index:06}"), format!("hash-{index}"), json!({"blob": rng.words(shape.submission_bytes)}).to_string()],
+                ).unwrap();
+        }
+        for index in 0..shape.clusters {
+            let cluster = fixture_cluster(index, shape, rng);
+            sqlite_insert_issue_cluster(&tx, &cluster).unwrap();
+            tx.execute(
+                    "INSERT INTO cluster_reports (cluster_id, install_id, submission_id, created_at) VALUES (?1, 'install-0', ?2, ?3)",
+                    params![cluster.id, format!("submission-{:06}", index % shape.submissions.max(1)), format!("2026-05-{:02}T00:00:00Z", 1 + index % 28)],
+                ).unwrap();
+        }
+        for index in 0..shape.leases {
+            let lease = fixture_lease(index, shape, rng);
+            tx.execute(
+                    "INSERT INTO worker_leases (id, cluster_id, install_id, state, leased_at, expires_at, work_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![lease.id, lease.cluster_id, lease.install_id, lease.state, lease.leased_at, lease.expires_at, lease.work_json.to_string()],
+                ).unwrap();
+        }
+        for index in 0..shape.attempts {
+            let attempt = fixture_attempt(index, shape, rng);
+            tx.execute(
+                    "INSERT INTO patch_attempts (id, cluster_id, lease_id, install_id, outcome, state, summary, bundle_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![attempt.id, attempt.cluster_id, attempt.lease_id, attempt.install_id, attempt.outcome, attempt.state, attempt.summary, fixture_sqlite_envelope_text(&attempt.bundle_json), attempt.created_at],
+                ).unwrap();
+        }
+        for index in 0..shape.evidence_requests {
+            tx.execute(
+                    "INSERT INTO evidence_requests (id, issue_id, requested_by_install_id, reason, requested_fields_json, requested_at, response_json) VALUES (?1, ?2, NULL, 'fixture', '[\"logs\"]', '2026-05-01T00:00:00Z', NULL)",
+                    params![format!("evidence-{index:04}"), format!("cluster-{:05}", index % shape.clusters)],
+                ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Writes a database of roughly production shape. Ignored by default; run
+    /// with `FIXER_FIXTURE_SQLITE=<path>` and/or `FIXER_FIXTURE_POSTGRES=<url>`.
+    /// The target must be empty: it is a throwaway database, never a live one.
+    #[test]
+    #[ignore = "writes a large fixture database; see FIXER_FIXTURE_* variables"]
+    fn generate_startup_maintenance_fixture() {
+        let shape = FixtureShape::from_env();
+        let runtime = test_runtime();
+        let sqlite_path = std::env::var("FIXER_FIXTURE_SQLITE").ok();
+        let postgres_url = std::env::var("FIXER_FIXTURE_POSTGRES").ok();
+        assert!(
+            sqlite_path.is_some() || postgres_url.is_some(),
+            "set a FIXER_FIXTURE_* target"
+        );
+        let mut rng = FixtureRng(0x5eed);
+        if let Some(path) = sqlite_path {
+            populate_fixture_sqlite(Path::new(&path), &shape, &mut rng);
+        }
+        let mut rng = FixtureRng(0x5eed);
+        if let Some(url) = postgres_url {
+            runtime.block_on(populate_fixture_postgres(&url, &shape, &mut rng));
+        }
+    }
+
+    /// Fills a (new or schema-only) PostgreSQL database with the fixture rows.
+    async fn populate_fixture_postgres(url: &str, shape: &FixtureShape, rng: &mut FixtureRng) {
+        let shared = PgClient::connect(url).await.unwrap();
+        let db = ServerDb::Postgres(Arc::new(shared));
+        init_db(&db, &FixerConfig::default()).await.unwrap();
+        let ServerDb::Postgres(shared) = &db else {
+            unreachable!()
+        };
+        let client = shared.dedicated().await.unwrap();
+        client.execute(
+            "INSERT INTO installs (install_id, first_seen, last_seen, mode, version) VALUES ('install-0', now(), now(), 'submitter-worker', '0.0.0-fixture')",
+            &[],
+        ).await.unwrap();
+        let received_at = parse_timestamp("2026-05-01T00:00:00Z").unwrap();
+        for index in 0..shape.submissions {
+            let id = format!("submission-{index:06}");
+            let hash = format!("hash-{index}");
+            let blob = json!({"blob": rng.words(shape.submission_bytes)});
+            client.execute(
+                "INSERT INTO submissions (id, install_id, content_hash, payload_hash, received_at, quarantined, bundle_json) VALUES ($1, 'install-0', $2, $2, $3, FALSE, $4)",
+                &[&id, &hash, &received_at, &blob],
+            ).await.unwrap();
+        }
+        for index in 0..shape.clusters {
+            let cluster = fixture_cluster(index, shape, rng);
+            pg_insert_issue_cluster(&client, &cluster).await.unwrap();
+            pg_insert_cluster_report(
+                &client,
+                &CurrentClusterReport {
+                    cluster_id: cluster.id.clone(),
+                    install_id: "install-0".to_string(),
+                    submission_id: format!("submission-{:06}", index % shape.submissions.max(1)),
+                    created_at: format!("2026-05-{:02}T00:00:00Z", 1 + index % 28),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for index in 0..shape.leases {
+            let lease = fixture_lease(index, shape, rng);
+            pg_insert_worker_lease(&client, &lease).await.unwrap();
+        }
+        for index in 0..shape.attempts {
+            let attempt = fixture_attempt(index, shape, rng);
+            pg_insert_patch_attempt(&client, &attempt).await.unwrap();
+        }
+        for index in 0..shape.evidence_requests {
+            pg_insert_evidence_request(
+                &client,
+                &CurrentEvidenceRequest {
+                    id: format!("evidence-{index:04}"),
+                    issue_id: format!("cluster-{:05}", index % shape.clusters),
+                    requested_by_install_id: None,
+                    reason: "fixture".to_string(),
+                    requested_fields_json: json!(["logs"]),
+                    requested_at: "2026-05-01T00:00:00Z".to_string(),
+                    response_json: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // ---- startup maintenance: batching ------------------------------------
+
+    fn small_fixture_shape(duplicate_pairs: usize) -> FixtureShape {
+        FixtureShape {
+            clusters: 6,
+            attempts: 23,
+            leases: 5,
+            submissions: 8,
+            evidence_requests: 3,
+            attempt_bytes: 400,
+            submission_bytes: 100,
+            duplicate_pairs,
+        }
+    }
+
+    fn sqlite_maintenance_fixture(shape: &FixtureShape) -> (tempfile::TempDir, ServerDb) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("server.sqlite3");
+        populate_fixture_sqlite(&path, shape, &mut FixtureRng(7));
+        (dir, ServerDb::Sqlite(path))
+    }
+
+    fn sqlite_db_path(db: &ServerDb) -> &Path {
+        match db {
+            ServerDb::Sqlite(path) => path,
+            ServerDb::Postgres(_) => panic!("expected sqlite test db"),
+        }
+    }
+
+    /// Every cell of the tables the maintenance rewrites, sorted by key so the
+    /// physical row order cannot matter.
+    fn dump_maintenance_tables(db: &ServerDb) -> BTreeMap<&'static str, Vec<String>> {
+        let connection = sqlite_connection(sqlite_db_path(db)).unwrap();
+        let mut dump = BTreeMap::new();
+        for table in [
+            "issue_clusters",
+            "cluster_reports",
+            "worker_leases",
+            "patch_attempts",
+            "evidence_requests",
+        ] {
+            let mut stmt = connection
+                .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                .unwrap();
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |row| {
+                    let mut cells = Vec::new();
+                    for index in 0..columns {
+                        cells.push(format!(
+                            "{:?}",
+                            row.get::<_, rusqlite::types::Value>(index)?
+                        ));
+                    }
+                    Ok(cells.join("|"))
+                })
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect::<Vec<_>>();
+            dump.insert(table, rows);
+        }
+        dump
+    }
+
+    fn load_state_for_test(db: &ServerDb) -> CurrentIssueState {
+        let connection = sqlite_connection(sqlite_db_path(db)).unwrap();
+        let all = 1_000_000;
+        let mut cluster_reports = sqlite_cluster_reports_batch(&connection, None, all).unwrap();
+        cluster_reports
+            .sort_by(|a, b| (&a.cluster_id, &a.install_id).cmp(&(&b.cluster_id, &b.install_id)));
+        CurrentIssueState {
+            issue_clusters: sqlite_issue_clusters_batch(&connection, "issue_clusters", None, all)
+                .unwrap(),
+            cluster_reports,
+            worker_leases: sqlite_keyset_batch(
+                &connection,
+                WORKER_LEASE_COLUMNS,
+                "worker_leases",
+                None,
+                all,
+                sqlite_worker_lease,
+            )
+            .unwrap(),
+            patch_attempts: sqlite_patch_attempts_batch(
+                &connection,
+                "patch_attempts",
+                None,
+                all,
+                true,
+            )
+            .unwrap(),
+            evidence_requests: sqlite_keyset_batch(
+                &connection,
+                EVIDENCE_REQUEST_COLUMNS,
+                "evidence_requests",
+                None,
+                all,
+                sqlite_evidence_request,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn run_backfill(db: &ServerDb, batch_rows: usize) {
+        test_runtime()
+            .block_on(backfill_result_classification(db, batch_rows))
+            .unwrap();
+    }
+
+    fn run_recluster(db: &ServerDb, batch_rows: usize) {
+        test_runtime()
+            .block_on(recluster_current_issue_state(db, 2, batch_rows))
+            .unwrap();
+    }
+
+    fn attempt_row(db: &ServerDb, id: &str) -> (String, String, String) {
+        sqlite_test_connection(db)
+            .query_row(
+                "SELECT outcome, summary, bundle_json FROM patch_attempts WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn backfill_batches_match_one_big_batch_and_canonicalise_only_what_needs_it() {
+        let shape = small_fixture_shape(0);
+        let (_big_dir, big) = sqlite_maintenance_fixture(&shape);
+        let (_small_dir, small) = sqlite_maintenance_fixture(&shape);
+        let before = dump_maintenance_tables(&small);
+        let clean_before = attempt_row(&small, "attempt-000001");
+
+        run_backfill(&big, 1_000);
+        // 23 attempts in batches of 2: 12 batches, so every cluster's attempts
+        // (the cluster id is index * 7 mod 6) straddle several batch boundaries.
+        run_backfill(&small, 2);
+
+        assert_eq!(
+            dump_maintenance_tables(&big),
+            dump_maintenance_tables(&small)
+        );
+        assert_ne!(
+            before,
+            dump_maintenance_tables(&small),
+            "backfill changed nothing"
+        );
+        // A row that needs canonicalising is rewritten in the column and in the
+        // stored envelope; a row that does not is left byte for byte alone.
+        let (_, summary, bundle) = attempt_row(&small, "attempt-000009");
+        assert_eq!(summary, "kworker+i915_flip an unknown wait");
+        let envelope: WorkerResultEnvelope = serde_json::from_str(&bundle).unwrap();
+        assert_eq!(envelope.attempt.summary, summary);
+        assert_eq!(attempt_row(&small, "attempt-000001"), clean_before);
+        let (outcome, _, _) = attempt_row(&small, "attempt-000000");
+        assert_ne!(
+            outcome, "patch",
+            "patch without a diff must be reclassified"
+        );
+        // Best attempts come out of the cluster's own attempts, wherever their
+        // rows sit in the batches.
+        let best = sqlite_test_connection(&small)
+            .query_row(
+                "SELECT count(*) FROM issue_clusters WHERE best_patch_json IS NOT NULL OR best_triage_json IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert!(best > 0);
+    }
+
+    #[test]
+    fn startup_maintenance_on_empty_tables_does_nothing() {
+        let (_dir, db) = init_test_server_db();
+        let before = dump_maintenance_tables(&db);
+        run_backfill(&db, 2);
+        run_recluster(&db, 2);
+        assert_eq!(before, dump_maintenance_tables(&db));
+    }
+
+    #[test]
+    fn recluster_leaves_consistent_clusters_untouched_for_any_batch_size() {
+        let (_dir, db) = sqlite_maintenance_fixture(&small_fixture_shape(0));
+        let before = dump_maintenance_tables(&db);
+        run_recluster(&db, 1);
+        assert_eq!(before, dump_maintenance_tables(&db));
+    }
+
+    #[test]
+    fn recluster_batches_match_the_in_memory_reference() {
+        let shape = small_fixture_shape(2);
+        let (_reference_dir, reference_db) = sqlite_maintenance_fixture(&shape);
+        let reference_state = load_state_for_test(&reference_db);
+        assert_eq!(reference_state.issue_clusters.len(), 6);
+        let expected = recluster_issue_state(reference_state, 2).unwrap().unwrap();
+
+        let mut results = Vec::new();
+        for batch_rows in [1, 2, 1_000] {
+            let (_dir, db) = sqlite_maintenance_fixture(&shape);
+            run_recluster(&db, batch_rows);
+            results.push(dump_maintenance_tables(&db));
+            let after = load_state_for_test(&db);
+            let mut expected_clusters = expected.issue_clusters.clone();
+            expected_clusters.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(
+                format!("{:?}", after.issue_clusters),
+                format!("{expected_clusters:?}"),
+                "batch_rows={batch_rows}"
+            );
+            let mut expected_attempts = expected.patch_attempts.clone();
+            expected_attempts.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(
+                format!("{:?}", after.patch_attempts),
+                format!("{expected_attempts:?}"),
+                "batch_rows={batch_rows}"
+            );
+            let mut expected_leases = expected.worker_leases.clone();
+            expected_leases.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(
+                format!("{:?}", after.worker_leases),
+                format!("{expected_leases:?}")
+            );
+            assert_eq!(
+                format!("{:?}", after.cluster_reports),
+                format!("{:?}", expected.cluster_reports)
+            );
+            let mut expected_evidence = expected.evidence_requests.clone();
+            expected_evidence.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(
+                format!("{:?}", after.evidence_requests),
+                format!("{expected_evidence:?}")
+            );
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+
+        // Two duplicate pairs collapse: 6 clusters become 4, and nothing is
+        // left pointing at a merged-away id.
+        assert_eq!(expected.issue_clusters.len(), 4);
+        let survivors = expected
+            .issue_clusters
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<HashSet<_>>();
+        assert!(
+            expected
+                .patch_attempts
+                .iter()
+                .all(|a| survivors.contains(a.cluster_id.as_str()))
+        );
+        assert!(
+            expected
+                .worker_leases
+                .iter()
+                .all(|l| survivors.contains(l.cluster_id.as_str()))
+        );
+        assert!(!expected.patch_attempts.is_empty());
+    }
+
+    #[test]
+    fn startup_maintenance_runs_end_to_end_on_a_fixture() {
+        let (_dir, db) = sqlite_maintenance_fixture(&small_fixture_shape(1));
+        test_runtime()
+            .block_on(run_startup_maintenance(&db, 2))
+            .unwrap();
+        let state = load_state_for_test(&db);
+        assert_eq!(state.issue_clusters.len(), 5);
+        assert!(
+            state
+                .patch_attempts
+                .iter()
+                .all(|a| a.outcome != "patch" || a.state == "ready")
+        );
+    }
+
+    /// Row count and content hash of every table the rewrite touches.
+    async fn pg_table_fingerprints(url: &str) -> Vec<(String, String)> {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut out = Vec::new();
+        for (table, key) in [
+            ("issue_clusters", "id"),
+            ("cluster_reports", "cluster_id, install_id"),
+            ("worker_leases", "id"),
+            ("patch_attempts", "id"),
+            ("evidence_requests", "id"),
+        ] {
+            let row = client
+                .query_one(
+                    &format!("SELECT count(*)::text, coalesce(md5(string_agg(md5(x::text), '' ORDER BY {key})), '-') FROM {table} x"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            out.push((row.get::<_, String>(0), row.get::<_, String>(1)));
+        }
+        out
+    }
+
+    /// Needs a private, empty PostgreSQL database in `FIXER_TEST_POSTGRES_URL`
+    /// (never a live one). Kills the rewrite's backend at two points and
+    /// requires the database to stay byte-identical, then lets a normal run
+    /// finish the rewrite.
+    #[test]
+    #[ignore = "needs FIXER_TEST_POSTGRES_URL pointing at a private, empty database"]
+    fn pg_recluster_rewrite_survives_a_killed_backend_and_retries() {
+        let url = std::env::var("FIXER_TEST_POSTGRES_URL").expect("FIXER_TEST_POSTGRES_URL");
+        let runtime = test_runtime();
+        runtime.block_on(async {
+            populate_fixture_postgres(&url, &small_fixture_shape(2), &mut FixtureRng(7)).await;
+            let shared = PgClient::connect(&url).await.unwrap();
+            let db = ServerDb::Postgres(Arc::new(shared));
+            let before = pg_table_fingerprints(&url).await;
+            assert_eq!(before[0].0, "6");
+            for point in ["after-temp-copies", "before-commit"] {
+                *RECLUSTER_KILL_POINT.lock().unwrap() = Some((point, url.clone()));
+                let outcome = recluster_current_issue_state(&db, 2, 2).await;
+                *RECLUSTER_KILL_POINT.lock().unwrap() = None;
+                assert!(outcome.is_err(), "{point}: the rewrite must fail closed");
+                assert_eq!(
+                    before,
+                    pg_table_fingerprints(&url).await,
+                    "{point}: database changed after a killed rewrite"
+                );
+            }
+            recluster_current_issue_state(&db, 2, 2).await.unwrap();
+            let after = pg_table_fingerprints(&url).await;
+            assert_eq!(after[0].0, "4", "retry must complete the rewrite");
+            assert_ne!(before, after);
+        });
     }
 }

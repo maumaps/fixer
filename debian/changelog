@@ -1,3 +1,14 @@
+fixer (0.258.0-1) unstable; urgency=medium
+
+  * Start the server with bounded memory. Startup maintenance used to load
+    whole tables, including every stored result bundle, into memory at once,
+    which needed about 5 GB and killed a 3.8 GB host in a restart loop. It
+    now reads in small batches, skips the rewrite when nothing changed, and
+    runs the rewrite on one dedicated database session so a lost connection
+    cannot leave the tables emptied.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Mon, 30 Nov 2026 23:30:07 +0400
+
 fixer (0.257.0-1) unstable; urgency=medium
 
   * Keep a D-Bus wedge finding for seven days after the wedged client is

@@ -145,6 +145,21 @@ impl PgClient {
         })
     }
 
+    /// Open a brand-new connection that is NOT managed by this handle.
+    ///
+    /// The returned client is a plain `tokio_postgres::Client`: when its
+    /// connection dies every later statement fails with `connection closed`,
+    /// and nothing ever reconnects underneath it. Work that must stay on one
+    /// session (a multi-statement transaction, session-local temp tables) has
+    /// to use this and not the reconnecting methods above, which would
+    /// silently run the next statement on a fresh session, outside the
+    /// transaction and without the temp tables. It also keeps request
+    /// handlers, which share this handle's connection, out of that
+    /// transaction.
+    pub async fn dedicated(&self) -> Result<Arc<Client>, Error> {
+        Self::spawn_connection(&self.url, &Arc::new(Liveness::default())).await
+    }
+
     /// Return a usable client, reconnecting first if the current one is closed.
     pub async fn current(&self) -> Result<Arc<Client>, Error> {
         {
