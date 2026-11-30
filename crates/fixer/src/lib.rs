@@ -12,6 +12,7 @@ pub mod pg;
 pub mod pow;
 pub mod privacy;
 pub mod proposal;
+pub mod safe_git;
 pub mod protocol;
 pub mod server;
 pub mod storage;

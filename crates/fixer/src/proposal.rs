@@ -1943,18 +1943,23 @@ fn snapshot_git_head_workspace(
     })?;
 
     let archive_path = bundle_dir.join("workspace-head.tar");
-    let archive_status = command_status_in_dir_with_timeout(
-        "git",
-        &[
-            "archive",
-            "--format=tar",
-            "--output",
-            archive_path.to_string_lossy().as_ref(),
-            "HEAD",
-        ],
-        source,
-        StdDuration::from_secs(PROPOSAL_COPY_TIMEOUT_SECONDS),
-    );
+    // `source` may belong to another user (an existing checkout), so git runs
+    // as its owner. That user cannot write into our root-owned bundle: the
+    // archive goes to a file we open and hand over as stdout.
+    let archive_status = fs::File::create(&archive_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| {
+            crate::safe_git::run_to_file(
+                Some(source),
+                &[
+                    std::ffi::OsStr::new("archive"),
+                    std::ffi::OsStr::new("--format=tar"),
+                    std::ffi::OsStr::new("HEAD"),
+                ],
+                file,
+                StdDuration::from_secs(PROPOSAL_COPY_TIMEOUT_SECONDS),
+            )
+        });
     let Ok(status) = archive_status else {
         let _ = fs::remove_dir_all(destination);
         let _ = fs::remove_file(&archive_path);
@@ -2076,6 +2081,7 @@ fn render_public_session_git_diff(
         &[
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--binary",
             "--relative",
             "--src-prefix=a/",
@@ -12368,4 +12374,152 @@ The symptom Fixer collected was a setting that kept reverting after each reload.
         );
         assert!(codex_bundle_has_source_diff(&patched.bundle_path));
     }
+
+    // ---- root proofs ------------------------------------------------------
+    // These need real root and a throwaway directory:
+    //   FIXER_ROOT_PROOF_DIR=/var/tmp/fixer-validation-authorproof-X \
+    //     sudo -n <test binary> --ignored --exact <name>
+    // A repository owned by an unprivileged user must never get a command run
+    // with root's privileges out of the code paths below.
+
+    fn proof_nobody() -> (String, u32) {
+        let out = std::process::Command::new("id").args(["-u", "nobody"]).output().unwrap();
+        let uid = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        ("nobody".to_string(), uid)
+    }
+
+    fn proof_sh(dir: &Path, script: &str) {
+        let status = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
+    }
+
+    /// A lease-user-owned workspace whose repository config tries to run
+    /// commands through textconv, fsmonitor and pager.
+    fn proof_hostile_workspace(root: &Path, marker_dir: &Path) -> PathBuf {
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(marker_dir).unwrap();
+        proof_sh(&ws, "git init -q && printf 'int x;\\n' > sl.c && printf 'sl.c diff=evil\\n' > .gitattributes && git add -A && git -c user.name=t -c user.email=t@t commit -qm base");
+        let m = marker_dir.display();
+        std::fs::write(
+            ws.join(".git/config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = sh -c 'id -u >> {m}/fsmonitor' x\n\tpager = sh -c 'id -u >> {m}/pager' x\n[diff \"evil\"]\n\ttextconv = \"sh -c 'id -u >> {m}/textconv; cat \\\"$1\\\"' x\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(ws.join("sl.c"), "int y;\n").unwrap();
+        let (_, uid) = proof_nobody();
+        proof_sh(root, &format!("chown -R {uid}:{uid} {}", ws.display()));
+        // The markers directory is writable by the unprivileged user too.
+        proof_sh(root, &format!("chown {uid}:{uid} {}", marker_dir.display()));
+        ws
+    }
+
+    fn proof_markers(marker_dir: &Path) -> Vec<(String, u32, String)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut found = std::fs::read_dir(marker_dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().to_string(),
+                    e.metadata().unwrap().uid(),
+                    std::fs::read_to_string(e.path()).unwrap_or_default().trim().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    }
+
+    #[test]
+    #[ignore = "needs root: see the comment above"]
+    fn root_proof_repository_config_never_runs_with_roots_privileges() {
+        let proof = PathBuf::from(std::env::var("FIXER_ROOT_PROOF_DIR").expect("FIXER_ROOT_PROOF_DIR"));
+        assert_eq!(
+            std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap(),
+            0,
+            "run as root"
+        );
+        let markers = proof.join("markers");
+        let ws = proof_hostile_workspace(&proof.join("case1"), &markers);
+        let (_, nobody) = proof_nobody();
+
+        let diff = super::render_public_session_git_diff(&ws, &["sl.c".to_string()])
+            .unwrap()
+            .expect("the diff is still produced");
+        assert!(diff.contains("-int x;") && diff.contains("+int y;"), "{diff}");
+        let changed = super::workspace_changed_paths(&ws);
+        assert_eq!(changed, vec!["sl.c".to_string()]);
+        // This helper runs `git diff` without --no-textconv: the configured
+        // textconv does run, and it must run as the workspace owner.
+        let _ = super::apparmor_profile_adds_root_read(&ws, "sl.c", "int y;\n");
+        // Textconv enabled and the directory declared safe, the way the flags
+        // cannot help: only the identity the process runs as protects here.
+        let out = crate::safe_git::run(
+            Some(&ws),
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("safe.directory=*"),
+                std::ffi::OsStr::new("diff"),
+                std::ffi::OsStr::new("HEAD"),
+            ],
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("+int y;"));
+
+        for (name, uid, content) in proof_markers(&markers) {
+            assert_ne!(uid, 0, "{name} was created by root");
+            assert_eq!(uid, nobody, "{name}");
+            assert!(content.lines().all(|line| line == nobody.to_string()), "{name}: {content}");
+        }
+        let textconv = proof_markers(&markers).into_iter().find(|m| m.0 == "textconv");
+        println!("textconv marker (owner uid, id -u output): {:?}", textconv);
+    }
+
+    #[test]
+    #[ignore = "needs root: see the comment above"]
+    fn root_proof_gitfile_and_symlinked_git_are_refused_not_followed() {
+        let proof = PathBuf::from(std::env::var("FIXER_ROOT_PROOF_DIR").expect("FIXER_ROOT_PROOF_DIR"));
+        let markers = proof.join("markers2");
+        let ws = proof_hostile_workspace(&proof.join("case2"), &markers);
+        let (_, uid) = proof_nobody();
+        // A second repository outside the workspace that the redirect points at.
+        let outside = proof.join("case2/outside.git");
+        proof_sh(&proof.join("case2"), &format!("cp -a {}/.git {}", ws.display(), outside.display()));
+        std::fs::write(
+            outside.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n\tfsmonitor = sh -c 'id -u >> {}/redirect' x\n", markers.display()),
+        )
+        .unwrap();
+        proof_sh(&proof.join("case2"), &format!("chown -R {uid}:{uid} {}", outside.display()));
+        for redirect in ["gitfile", "symlink"] {
+            proof_sh(&ws, "rm -rf .git");
+            if redirect == "gitfile" {
+                std::fs::write(ws.join(".git"), format!("gitdir: {}\n", outside.display())).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&outside, ws.join(".git")).unwrap();
+            }
+            proof_sh(&proof.join("case2"), &format!("chown -h {uid}:{uid} {}/.git", ws.display()));
+            assert!(
+                super::render_public_session_git_diff(&ws, &[]).is_err(),
+                "{redirect} .git must be refused"
+            );
+            assert!(super::workspace_changed_paths(&ws).is_empty());
+        }
+        for (name, owner, _) in proof_markers(&markers) {
+            assert_ne!(owner, 0, "{name} was created by root");
+        }
+        assert!(
+            !markers.join("redirect").exists(),
+            "the redirected repository's config never ran"
+        );
+    }
+
 }

@@ -35,6 +35,16 @@ pub fn find_in_path(binary: &str) -> Option<PathBuf> {
 }
 
 pub fn command_output(program: &str, args: &[&str]) -> Result<String> {
+    if program == "git" {
+        // `git -C <dir> ...`: the directory decides who git runs as.
+        let (dir, rest) = match args {
+            ["-C", dir, rest @ ..] => (Some(Path::new(dir)), rest),
+            _ => (None, args),
+        };
+        let rest = rest.iter().map(OsStr::new).collect::<Vec<_>>();
+        let output = crate::safe_git::run(dir, &rest, Duration::from_secs(120))?;
+        return command_output_from_status(program, output);
+    }
     let output = Command::new(program)
         .args(args)
         .output()
@@ -146,6 +156,11 @@ fn run_command_os_with_timeout(
     timeout: Duration,
 ) -> Result<Output> {
     let timeout = timeout.max(Duration::from_secs(1));
+    if program == "git" {
+        // Every git invocation, whoever the caller, goes through the one
+        // place that decides which user git runs as and bounds its output.
+        return crate::safe_git::run(current_dir, args, timeout);
+    }
     if program != "timeout" && command_exists("timeout") {
         let mut command = Command::new("timeout");
         command

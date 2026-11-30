@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
@@ -330,13 +329,11 @@ fn is_dirty_git_checkout(path: &Path) -> bool {
     if !path.join(".git").exists() {
         return false;
     }
-    let Ok(output) = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .arg("status")
-        .arg("--porcelain")
-        .output()
-    else {
+    let Ok(output) = crate::safe_git::run(
+        Some(path),
+        &[std::ffi::OsStr::new("status"), std::ffi::OsStr::new("--porcelain")],
+        std::time::Duration::from_secs(60),
+    ) else {
         return true;
     };
     !output.status.success() || !output.stdout.is_empty()
