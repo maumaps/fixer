@@ -1,3 +1,18 @@
+fixer (0.260.0-1) unstable; urgency=medium
+
+  * The daemon no longer runs git with its own privileges inside workspaces
+    owned by another user. Git now runs as the directory's owner with a
+    clean environment, repositories with a redirected .git are refused, and
+    git output is size- and time-bounded. Before, a repository setting in a
+    lease user's workspace could make root run a command.
+  * Every proposed patch is applied and built in a sandbox before it is
+    called ready; a patch that does not build is not offered, and the build
+    error is given to the next attempt. Builds run as a throwaway user with
+    no network, no access to home directories and a read-only system, under
+    memory, CPU and time limits.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Tue, 01 Dec 2026 01:45:15 +0400
+
 fixer (0.259.0-1) unstable; urgency=medium
 
   * Run Codex unattended with the approval policy passed where Codex reads
