@@ -132,9 +132,11 @@ pub fn create_proposal_with_prior_patch(
         )?;
         let status = execute_codex_job(config, &job)
             .or_else(|error| record_failed_codex_job(&job, "runtime", Some(error.to_string())))?;
+        let stored_state = stored_proposal_state(&status, &job.bundle_dir);
+        record_codex_provider_outcome(store, config, &stored_state)?;
         return store.update_proposal_state(
             proposal.id,
-            &status.state,
+            &stored_state,
             status.output_path.as_deref().or(Some(&job.output_path)),
         );
     }
@@ -185,6 +187,108 @@ pub fn create_proposal_with_prior_patch(
         "codex" => unreachable!("codex proposals are handled before deterministic bundle setup"),
         other => Err(anyhow!("unknown proposal engine `{other}`")),
     }
+}
+
+/// Proposal states beyond `ready`/`failed`:
+///
+/// * `deferred`: the engine never produced anything because the provider was
+///   rate limited or unavailable (HTTP 429, usage limit, 503). Nothing about the
+///   opportunity was learned, so this is "retry later", not a failed attempt.
+/// * `diagnosis`: the engine finished but left no source diff. `ready` means
+///   "has a diff"; a no-patch outcome is a diagnosis, not a patch.
+pub const PROPOSAL_STATE_DEFERRED: &str = "deferred";
+pub const PROPOSAL_STATE_DIAGNOSIS: &str = "diagnosis";
+
+/// True when the engine log shows the provider refusing or dropping requests
+/// (rate limit, exhausted usage, 503), judged from Codex's own error events and
+/// not from the whole transcript: the transcript can quote evidence files that
+/// merely contain words such as "quota" or "429".
+pub fn transient_provider_failure(log: &str) -> bool {
+    log.lines().any(|line| {
+        let line = line.trim_start();
+        let is_error_event =
+            line.starts_with("{\"type\":\"error\"") || line.starts_with("{\"type\":\"turn.failed\"");
+        if !is_error_event {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        lower.contains("429")
+            || lower.contains("too many requests")
+            || lower.contains("usage limit")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("503 service unavailable")
+            || lower.contains("burn window closed")
+    })
+}
+
+fn failed_stage_state(stage_log: &str) -> &'static str {
+    if transient_provider_failure(stage_log) {
+        PROPOSAL_STATE_DEFERRED
+    } else {
+        "failed"
+    }
+}
+
+/// The `proposals.state` to store for a finished Codex job. The job's own
+/// `status.json` keeps saying `ready` for a completed run; only the stored row
+/// is refined, so recovery of unpublished worker bundles is unaffected.
+pub fn stored_proposal_state(status: &CodexJobStatus, bundle_dir: &Path) -> String {
+    if status.state == "ready" && !codex_bundle_has_source_diff(bundle_dir) {
+        return PROPOSAL_STATE_DIAGNOSIS.to_string();
+    }
+    status.state.clone()
+}
+
+pub fn codex_bundle_has_source_diff(bundle_dir: &Path) -> bool {
+    load_published_codex_session(bundle_dir)
+        .ok()
+        .and_then(|session| {
+            session
+                .get("diff")
+                .and_then(Value::as_str)
+                .map(|diff| !diff.trim().is_empty())
+        })
+        .unwrap_or(false)
+}
+
+const CODEX_DEFERRED_UNTIL_KEY: &str = "codex_provider_deferred_until";
+const CODEX_DEFERRAL_STREAK_KEY: &str = "codex_provider_deferral_streak";
+const CODEX_DEFERRAL_BASE_SECONDS: i64 = 900;
+
+/// Backoff after a deferred run: 15 min doubling per consecutive deferral,
+/// capped at `rate_limit_cooldown_seconds`. Any run that reaches the model
+/// output resets it.
+pub fn record_codex_provider_outcome(
+    store: &Store,
+    config: &FixerConfig,
+    stored_state: &str,
+) -> Result<()> {
+    if stored_state != PROPOSAL_STATE_DEFERRED {
+        store.set_local_state(CODEX_DEFERRAL_STREAK_KEY, &0u32)?;
+        store.clear_local_state(CODEX_DEFERRED_UNTIL_KEY)?;
+        return Ok(());
+    }
+    let streak: u32 = store
+        .get_local_state(CODEX_DEFERRAL_STREAK_KEY)?
+        .unwrap_or(0);
+    let cap = (config.patch.rate_limit_cooldown_seconds as i64).max(CODEX_DEFERRAL_BASE_SECONDS);
+    let delay = (CODEX_DEFERRAL_BASE_SECONDS << streak.min(16)).min(cap);
+    store.set_local_state(CODEX_DEFERRAL_STREAK_KEY, &(streak + 1))?;
+    store.set_local_state(
+        CODEX_DEFERRED_UNTIL_KEY,
+        &(Utc::now() + ChronoDuration::seconds(delay)).to_rfc3339(),
+    )?;
+    Ok(())
+}
+
+/// When the provider backoff ends, if it is still running.
+pub fn codex_provider_deferred_until(store: &Store) -> Result<Option<DateTime<Utc>>> {
+    let raw: Option<String> = store.get_local_state(CODEX_DEFERRED_UNTIL_KEY)?;
+    Ok(raw
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|value| value.with_timezone(&Utc))
+        .filter(|until| *until > Utc::now()))
 }
 
 pub fn record_failed_codex_job(
@@ -747,7 +851,7 @@ pub fn execute_codex_job(config: &FixerConfig, job: &CodexJobSpec) -> Result<Cod
             )?;
             let status = CodexJobStatus {
                 job_id: job.job_id.clone(),
-                state: "failed".to_string(),
+                state: failed_stage_state(&plan_stage.log).to_string(),
                 started_at,
                 finished_at,
                 output_path: job.output_path.exists().then(|| job.output_path.clone()),
@@ -832,7 +936,7 @@ pub fn execute_codex_job(config: &FixerConfig, job: &CodexJobSpec) -> Result<Cod
         )?;
         let status = CodexJobStatus {
             job_id: job.job_id.clone(),
-            state: "failed".to_string(),
+            state: failed_stage_state(&patch_stage.log).to_string(),
             started_at,
             finished_at,
             output_path: job.output_path.exists().then(|| job.output_path.clone()),
@@ -2954,6 +3058,10 @@ fn source_workspace_root_from_bundle(bundle_dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn codex_approval_policy_override(policy: &str) -> String {
+    format!("approval_policy=\"{policy}\"")
+}
+
 fn run_codex_process(
     config: &FixerConfig,
     repo_root: &std::path::Path,
@@ -2983,10 +3091,20 @@ fn run_codex_process(
     if let Some(codex_home) = &config.patch.codex_home {
         cmd.env("CODEX_HOME", codex_home);
     }
-    if let Some(approval_policy) = &config.patch.approval_policy {
-        cmd.arg("-a").arg(approval_policy);
-    }
     cmd.arg("exec");
+    // `codex exec --help` has no `-a/--ask-for-approval`; only the top-level
+    // `codex -a` has, and it never reaches a resumed thread, whose saved
+    // reviewer then makes every approval request fail ("This thread is
+    // configured to ask a human for approval"). `-c approval_policy=...` is the
+    // documented exec-level override and `exec resume` takes it as well.
+    let approval_override = config
+        .patch
+        .approval_policy
+        .as_deref()
+        .map(codex_approval_policy_override);
+    if let Some(approval_override) = &approval_override {
+        cmd.arg("-c").arg(approval_override);
+    }
     cmd.arg("--skip-git-repo-check");
     let explicit_json_events = config.patch.codex_args.iter().any(|arg| arg == "--json");
     let supports_json_events = explicit_json_events || codex_supports_json_events_flag(config);
@@ -3010,6 +3128,9 @@ fn run_codex_process(
     }
     if let Some(session_id) = resume_state.and_then(CodexResumeState::session_id) {
         cmd.arg("resume").arg(session_id);
+        if let Some(approval_override) = &approval_override {
+            cmd.arg("-c").arg(approval_override);
+        }
     }
     cmd.arg("-")
         .stdin(Stdio::piped())
@@ -7636,6 +7757,11 @@ mod tests {
         summarize_related_desktop_signals, summarize_related_input_config_constraints,
         timeout_error_summary,
     };
+    use super::{
+        PROPOSAL_STATE_DEFERRED, PROPOSAL_STATE_DIAGNOSIS, codex_bundle_has_source_diff,
+        codex_provider_deferred_until, create_proposal, load_codex_job_status, run_codex_process,
+        transient_provider_failure,
+    };
     use crate::config::FixerConfig;
     use crate::models::{
         CodexJobStatus, FindingInput, FindingRecord, InstalledPackageMetadata, ObservedArtifact,
@@ -9872,7 +9998,7 @@ exit 0
         assert!(lines[0].contains("exec"));
         assert!(lines[0].contains("--json"));
         assert!(!lines[0].contains(" resume "));
-        assert!(lines[1].contains(" resume 11111111-1111-4111-8111-111111111111 -"));
+        assert!(lines[1].contains(" resume 11111111-1111-4111-8111-111111111111 -c approval_policy=\"never\" -"));
         assert_eq!(
             stage.models_used,
             vec!["gpt-5.4".to_string(), "gpt-5.3-codex-spark".to_string()]
@@ -12019,5 +12145,227 @@ not run
             ]),
             vec!["src/pk-spawn.c".to_string()]
         );
+    }
+
+    /// Writes an executable fake `codex` that logs its argv and then runs `body`
+    /// (shell) with `$out` set to the `-o` file and `$root` to the `-C` dir.
+    fn fake_codex_with_body(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-codex.sh");
+        let args_log = dir.join("codex-args.log");
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
+  printf '%s\n' 'Usage: codex exec [OPTIONS]'
+  printf '%s\n' '      --json'
+  exit 0
+fi
+printf '%s\n' "$*" >> '{args_log}'
+out=''
+root=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2;;
+    -C) root="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+{body}
+"#,
+                args_log = args_log.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// Store + opportunity + prepared workspace + config around a fake codex.
+    fn codex_job_fixture(
+        dir: &Path,
+        body: &str,
+    ) -> (Store, FixerConfig, OpportunityRecord, PreparedWorkspace) {
+        let workspace_root = dir.join("source");
+        std::fs::create_dir_all(workspace_root.join("src")).unwrap();
+        std::fs::write(workspace_root.join("src/file.cpp"), "before\n").unwrap();
+        let store = Store::open(&dir.join("fixer.sqlite3")).unwrap();
+        let finding_id = store
+            .record_finding(&FindingInput {
+                kind: "investigation".to_string(),
+                title: "Provider outcome repro".to_string(),
+                severity: "medium".to_string(),
+                fingerprint: "provider-outcome-row".to_string(),
+                summary: "Codex outcome handling".to_string(),
+                details: json!({ "subsystem": "desktop-input-config" }),
+                artifact: None,
+                repo_root: None,
+                ecosystem: Some("debian".to_string()),
+            })
+            .unwrap();
+        let opportunity = store.get_opportunity_by_finding(finding_id).unwrap();
+        let mut config = FixerConfig::default();
+        config.service.state_dir = dir.join("state");
+        config.patch.codex_command = fake_codex_with_body(dir, body).display().to_string();
+        config.patch.plan_before_patch = false;
+        config.patch.review_after_patch = false;
+        config.patch.model = None;
+        config.patch.spark_model = None;
+        config.patch.codex_timeout_seconds = 0;
+        let workspace = PreparedWorkspace {
+            repo_root: workspace_root,
+            ecosystem: Some("debian".to_string()),
+            source_kind: "debian-source".to_string(),
+            package_name: Some("example".to_string()),
+            source_package: Some("example".to_string()),
+            homepage: None,
+            acquisition_note: "prepared from test source".to_string(),
+        };
+        (store, config, opportunity, workspace)
+    }
+
+    #[test]
+    fn codex_gets_exec_level_approval_override_on_fresh_and_resumed_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_codex_with_body(dir.path(), "printf 'x\\n' > \"$out\"");
+        let repo_root = dir.path().join("workspace");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let mut config = FixerConfig::default();
+        config.patch.codex_command = fake.display().to_string();
+        config.patch.codex_timeout_seconds = 0;
+        config.patch.approval_policy = Some("never".to_string());
+        std::fs::write(dir.path().join("sid.txt"), "session-old\n").unwrap();
+        let resume = super::CodexResumeState::new(dir.path().join("sid.txt"));
+        for state in [None, Some(&resume)] {
+            run_codex_process(
+                &config,
+                &repo_root,
+                &dir.path().join("out.txt"),
+                "p",
+                None,
+                None,
+                state,
+            )
+            .unwrap();
+        }
+        let log = std::fs::read_to_string(dir.path().join("codex-args.log")).unwrap();
+        let lines = log.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(line.starts_with("exec "), "no top-level -a before exec: {line}");
+            assert!(line.contains("-c approval_policy=\"never\""), "{line}");
+            assert!(!line.contains(" -a "), "{line}");
+        }
+        assert!(
+            lines[1].contains("resume session-old -c approval_policy=\"never\" -"),
+            "resume must carry the override itself: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn transient_provider_failure_reads_error_events_not_transcript_text() {
+        // Real shapes seen on a production install.
+        let usage = "{\"type\":\"error\",\"message\":\"Reconnecting... 3/5 (exceeded retry limit, last status: 429 Too Many Requests, request id: 17b6ddc0)\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"You've hit your usage limit. Try again later.\"}}";
+        let burn = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"unexpected status 503 Service Unavailable: opportunistic burn window closed: no expendable account has emergency foreground reserve\"}}";
+        // A transcript quoting an evidence file must not look like a provider failure.
+        let quoted = "{\"type\":\"item.completed\",\"item\":{\"aggregated_output\":\"quota exceeded 429 rate limit in evidence.json\"}}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"sandbox denied write\"}}";
+        assert!(transient_provider_failure(usage));
+        assert!(transient_provider_failure(burn));
+        assert!(!transient_provider_failure(quoted));
+    }
+
+    #[test]
+    fn rate_limited_plan_is_deferred_with_growing_backoff_not_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mut config, opportunity, workspace) = codex_job_fixture(
+            dir.path(),
+            r#"printf '%s\n' '{"type":"error","message":"Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"You have hit your usage limit."}}'
+exit 1"#,
+        );
+        config.patch.plan_before_patch = true;
+        assert!(codex_provider_deferred_until(&store).unwrap().is_none());
+
+        let first = create_proposal(&store, &config, &opportunity, &workspace, "codex").unwrap();
+        assert_eq!(first.state, PROPOSAL_STATE_DEFERRED);
+        let status = load_codex_job_status(&first.bundle_path).unwrap();
+        assert_eq!(status.state, PROPOSAL_STATE_DEFERRED);
+        assert_eq!(status.failure_stage.as_deref(), Some("plan"));
+        let until1 = codex_provider_deferred_until(&store).unwrap().unwrap();
+
+        let second = create_proposal(&store, &config, &opportunity, &workspace, "codex").unwrap();
+        assert_eq!(second.state, PROPOSAL_STATE_DEFERRED);
+        let until2 = codex_provider_deferred_until(&store).unwrap().unwrap();
+        assert!(until2 > until1, "backoff must grow: {until1} -> {until2}");
+    }
+
+    #[test]
+    fn execution_failure_that_is_not_the_provider_stays_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mut config, opportunity, workspace) = codex_job_fixture(
+            dir.path(),
+            r#"printf '%s\n' '{"type":"turn.failed","error":{"message":"sandbox denied write"}}'
+exit 1"#,
+        );
+        config.patch.plan_before_patch = true;
+        let proposal = create_proposal(&store, &config, &opportunity, &workspace, "codex").unwrap();
+        assert_eq!(proposal.state, "failed");
+        assert!(codex_provider_deferred_until(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn ready_means_diff_and_a_no_patch_run_is_a_diagnosis() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, config, opportunity, workspace) = codex_job_fixture(
+            dir.path(),
+            r#"printf '%s\n' '## Patch Pass
+
+No source change landed. The cause is outside this repository.
+' > "$out""#,
+        );
+        let proposal = create_proposal(&store, &config, &opportunity, &workspace, "codex").unwrap();
+        assert_eq!(proposal.state, PROPOSAL_STATE_DIAGNOSIS);
+        // status.json still records the run as completed so recovery is unchanged.
+        assert_eq!(load_codex_job_status(&proposal.bundle_path).unwrap().state, "ready");
+
+        // Same fixture, but the engine edits the workspace and names the path.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (store2, config2, opportunity2, workspace2) = codex_job_fixture(
+            dir2.path(),
+            r#"printf 'after\n' > "$root/src/file.cpp"
+printf '%s\n' '## Patch Pass
+
+Subject: example: fix
+
+## Evidence Confidence
+observed
+
+## Commit Message
+Keep the configured value instead of resetting it to the stale default. The reset happened every time the file was reloaded, so the setting was lost; the change preserves it across reloads.
+
+## Issue Connection
+The symptom Fixer collected was a setting that kept reverting after each reload. The likely cause is the stale default written back in src/file.cpp, and the failure was observed by Fixer and not independently reproduced. The change keeps the loaded value and updates the reload path to stop overwriting it. The expected effect is that the setting survives a reload; this should prevent the revert.
+
+## Git Add Paths
+- src/file.cpp
+
+## Validation
+- make check: not run because the fixture has no build system; the exact blocker is that no Makefile exists.
+' > "$out""#,
+        );
+        let patched =
+            create_proposal(&store2, &config2, &opportunity2, &workspace2, "codex").unwrap();
+        assert_eq!(
+            patched.state,
+            "ready",
+            "a run with a diff is a ready patch: {:?}",
+            load_codex_job_status(&patched.bundle_path).unwrap().error
+        );
+        assert!(codex_bundle_has_source_diff(&patched.bundle_path));
     }
 }

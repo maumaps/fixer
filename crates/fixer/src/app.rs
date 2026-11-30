@@ -334,9 +334,15 @@ impl App {
                                 Some(error.to_string()),
                             )
                         })?;
+                    let stored_state = proposal::stored_proposal_state(&status, &job.bundle_dir);
+                    proposal::record_codex_provider_outcome(
+                        &self.store,
+                        &self.config,
+                        &stored_state,
+                    )?;
                     return self.store.update_proposal_state(
                         proposal.id,
-                        &status.state,
+                        &stored_state,
                         status.output_path.as_deref().or(Some(&job.output_path)),
                     );
                 }

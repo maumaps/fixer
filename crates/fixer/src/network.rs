@@ -873,10 +873,12 @@ fn create_worker_codex_proposal(
                     serde_json::to_vec_pretty(&job)?,
                 )?;
                 let status = run_codex_job_as_user(store, config, &job)?;
+                let stored_state = proposal::stored_proposal_state(&status, &job.bundle_dir);
+                proposal::record_codex_provider_outcome(store, config, &stored_state)?;
                 store.create_proposal(
                     opportunity.id,
                     tool_name,
-                    &status.state,
+                    &stored_state,
                     &job.bundle_dir,
                     status.output_path.as_deref(),
                 )
@@ -1045,6 +1047,21 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
             Err(error) => return Err(error),
         }
     }
+    // A rate-limited or unavailable provider is "retry later": do not lease
+    // work (and so do not burn an attempt on a cluster) until the backoff ends.
+    if let Some(until) = proposal::codex_provider_deferred_until(store)? {
+        return Ok(WorkerRunOutcome {
+            hello,
+            offer: WorkOffer {
+                message: format!(
+                    "Codex provider is rate limited or unavailable; not leasing work until {}",
+                    until.to_rfc3339()
+                ),
+                lease: None,
+            },
+            result: None,
+        });
+    }
     if let Some(denied_until) = opportunistic_cached_denial(store, config)? {
         if denied_until > Utc::now() {
             return Ok(WorkerRunOutcome {
@@ -1175,6 +1192,20 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                 &opportunity,
                 &workspace,
             ) {
+                Ok(local_proposal) if local_proposal.state == proposal::PROPOSAL_STATE_DEFERRED => {
+                    // Nothing was learned about the cluster, so no attempt is
+                    // reported; the lease simply runs out and the provider
+                    // backoff keeps the next poll from leasing again.
+                    offer.message = format!(
+                        "worker lease {} deferred: Codex provider rate limited or unavailable",
+                        lease.lease_id
+                    );
+                    return Ok(WorkerRunOutcome {
+                        hello,
+                        offer,
+                        result: None,
+                    });
+                }
                 Ok(local_proposal) => {
                     let submission_bundle =
                         proposal::prepare_submission(store, local_proposal.id).ok();
@@ -1252,7 +1283,7 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                         &local_proposal,
                         lease.issue.best_patch.as_ref(),
                     );
-                    let is_triage_ready = local_proposal.state == "ready"
+                    let is_triage_ready = local_proposal_completed(&local_proposal.state)
                         && !published_session_has_diff(published_session_ref)
                         && published_session_marks_successful_triage(published_session_ref);
                     if is_triage_ready {
@@ -1307,7 +1338,11 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                             } else {
                                 "patch".to_string()
                             },
+                            // The wire protocol knows `ready` + outcome `triage`;
+                            // the local `diagnosis` state maps onto it.
                             state: if invalidates_prior_patch.is_some() {
+                                "ready".to_string()
+                            } else if local_proposal.state == proposal::PROPOSAL_STATE_DIAGNOSIS {
                                 "ready".to_string()
                             } else {
                                 local_proposal.state.clone()
@@ -1326,7 +1361,7 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                                     "Fixer re-reviewed the previous patch, found it stale or incorrect, and reopened the issue for another pass. No replacement patch survived review yet."
                                         .to_string()
                                 }
-                            } else if local_proposal.state == "ready" {
+                            } else if local_proposal_completed(&local_proposal.state) {
                                 if is_triage_ready {
                                     if supports_process_report {
                                         format!(
@@ -3491,6 +3526,12 @@ fn process_investigation_blocked_patch_summary(
     }
 }
 
+/// A local proposal that ran to completion: a patch (`ready`) or a no-patch
+/// diagnosis.
+fn local_proposal_completed(state: &str) -> bool {
+    state == "ready" || state == proposal::PROPOSAL_STATE_DIAGNOSIS
+}
+
 fn published_session_has_diff(session: Option<&Value>) -> bool {
     session
         .and_then(|value| value.get("diff"))
@@ -3732,7 +3773,7 @@ fn prior_patch_review_rejected_for_refresh(
     local_proposal: &ProposalRecord,
     prior_best_patch: Option<&PatchAttempt>,
 ) -> Option<CodexJobStatus> {
-    if prior_best_patch.is_none() || local_proposal.state == "ready" {
+    if prior_best_patch.is_none() || local_proposal_completed(&local_proposal.state) {
         return None;
     }
     let status = proposal::load_codex_job_status(&local_proposal.bundle_path).ok()?;

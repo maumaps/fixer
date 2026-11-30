@@ -1445,7 +1445,7 @@ impl Store {
             FROM proposals p
             LEFT JOIN proposal_publications pp ON pp.proposal_id = p.id
             WHERE p.engine = 'codex'
-              AND p.state = 'ready'
+              AND p.state IN ('ready', 'diagnosis')
               AND pp.proposal_id IS NULL
             ORDER BY p.id
             ",
@@ -1468,7 +1468,7 @@ impl Store {
             JOIN proposals p ON p.opportunity_id = o.id
             LEFT JOIN proposal_publications pp ON pp.proposal_id = p.id
             WHERE f.details_json LIKE '%perf_data%'
-              AND (p.state = 'running' OR (p.state = 'ready' AND pp.proposal_id IS NULL))
+              AND (p.state = 'running' OR (p.state IN ('ready', 'diagnosis') AND pp.proposal_id IS NULL))
             ",
         )?;
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
@@ -1529,14 +1529,14 @@ impl Store {
             JOIN opportunities o ON o.id = p.opportunity_id
             LEFT JOIN proposal_publications pp ON pp.proposal_id = p.id
             WHERE p.engine = 'codex'
-              AND p.state = 'ready'
+              AND p.state IN ('ready', 'diagnosis')
               {publication_filter}
               AND NOT EXISTS (
                     SELECT 1
                     FROM proposals newer
                     WHERE newer.opportunity_id = p.opportunity_id
                       AND newer.engine = 'codex'
-                      AND newer.state = 'ready'
+                      AND newer.state IN ('ready', 'diagnosis')
                       AND (
                             newer.updated_at > p.updated_at
                             OR (newer.updated_at = p.updated_at AND newer.id > p.id)
@@ -1591,7 +1591,7 @@ impl Store {
                 FROM proposals
                 WHERE opportunity_id = ?1
                   AND engine = 'codex'
-                  AND state = 'ready'
+                  AND state IN ('ready', 'diagnosis')
                 ORDER BY updated_at DESC, id DESC
                 LIMIT 1
                 ",
@@ -1665,13 +1665,13 @@ impl Store {
             FROM proposals p
             JOIN synced_issue_links sil ON sil.local_opportunity_id = p.opportunity_id
             WHERE p.engine = 'codex'
-              AND p.state = 'ready'
+              AND p.state IN ('ready', 'diagnosis')
               AND NOT EXISTS (
                     SELECT 1
                     FROM proposals newer
                     WHERE newer.opportunity_id = p.opportunity_id
                       AND newer.engine = 'codex'
-                      AND newer.state = 'ready'
+                      AND newer.state IN ('ready', 'diagnosis')
                       AND (
                             newer.updated_at > p.updated_at
                             OR (newer.updated_at = p.updated_at AND newer.id > p.id)
