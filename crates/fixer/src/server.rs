@@ -7932,6 +7932,8 @@ struct WorkerCandidate {
     last_attempt_at: Option<DateTime<Utc>>,
     last_attempt_model: Option<String>,
     latest_attempt: Option<PatchAttempt>,
+    /// How many worker attempts the cluster has had, of any outcome.
+    attempt_count: i64,
     has_best_triage: bool,
     best_patch_has_upstream_review: bool,
     rerunnable_source_handoff: Option<PublicTriageHandoff>,
@@ -7996,7 +7998,12 @@ async fn next_issue_for_worker(
                     SELECT 1
                     FROM upstream_reviews review
                     WHERE review.patch_issue_id = issue.id
-               ) AS best_patch_has_upstream_review
+               ) AS best_patch_has_upstream_review,
+               (
+                    SELECT COUNT(*)
+                    FROM patch_attempts attempt
+                    WHERE attempt.cluster_id = issue.id
+               ) AS attempt_count
         FROM issue_clusters issue
         WHERE promoted = TRUE
           AND public_visible = TRUE
@@ -8053,7 +8060,12 @@ async fn next_issue_for_worker(
                     SELECT 1
                     FROM upstream_reviews review
                     WHERE review.patch_issue_id = issue.id
-               ) AS best_patch_has_upstream_review
+               ) AS best_patch_has_upstream_review,
+               (
+                    SELECT COUNT(*)
+                    FROM patch_attempts attempt
+                    WHERE attempt.cluster_id = issue.id
+               ) AS attempt_count
         FROM issue_clusters issue
         WHERE promoted = 1
           AND public_visible = 1
@@ -8115,6 +8127,7 @@ async fn next_issue_for_worker(
                         .get::<_, Option<String>>(12)?
                         .and_then(|raw| latest_attempt_from_json_str(&raw).ok());
                     let best_patch_has_upstream_review = row.get::<_, i64>(13)? != 0;
+                    let attempt_count = row.get::<_, i64>(14)?;
                     let rerunnable_source_handoff = best_triage
                         .as_ref()
                         .and_then(rerunnable_source_handoff)
@@ -8134,6 +8147,7 @@ async fn next_issue_for_worker(
                         last_attempt_at,
                         last_attempt_model,
                         latest_attempt,
+                        attempt_count,
                         has_best_triage: best_triage.is_some(),
                         best_patch_has_upstream_review,
                         rerunnable_source_handoff,
@@ -8170,6 +8184,78 @@ fn candidate_has_rerunnable_source_handoff(candidate: &WorkerCandidate) -> bool 
     candidate.rerunnable_source_handoff.is_some()
 }
 
+/// Selection rule for worker leases: bounded and fair.
+///
+/// 1. A cluster gets at most `WORKER_MAX_ATTEMPTS_PER_ISSUE` attempts, and
+///    each retry waits twice as long as the previous one (the configured
+///    cooldown doubling per attempt, capped at a week).
+/// 2. A cluster whose latest attempt ended as a final no-patch diagnosis
+///    (triage/impossible) is not leased again until its evidence changed; the
+///    attempt cap above also lifts only on changed evidence.
+/// 3. "Evidence changed" is what the server can observe: this server is newer
+///    than the fixer that made the latest attempt (the code that judged it
+///    improved), or the cluster resurfaced more than a week after it.
+/// 4. Never-attempted clusters sort ahead of attempted ones in every tier, so
+///    high-score clusters nobody has tried are not starved by a few that are
+///    re-run forever.
+///
+/// Rejected: the old last resort that, when every candidate was cooling down,
+/// leased the one with the oldest attempt anyway. It ignored the cooldown by
+/// design and, with a small promoted set, re-leased the same few clusters
+/// (one 2,094 times) while 1,210 high-score ones never got a turn. An idle
+/// worker is the correct outcome when nothing qualifies.
+const WORKER_MAX_ATTEMPTS_PER_ISSUE: i64 = 3;
+const WORKER_RETRY_BACKOFF_CAP_SECONDS: i64 = 7 * 24 * 3600;
+const WORKER_RESURFACED_AFTER_SECONDS: i64 = 7 * 24 * 3600;
+
+fn candidate_has_new_evidence(candidate: &WorkerCandidate) -> bool {
+    let Some(latest) = candidate.latest_attempt.as_ref() else {
+        return false;
+    };
+    let newer_fixer = patch_attempt_fixer_version(latest)
+        .is_some_and(|version| is_binary_upgrade_available(version, current_binary_version()));
+    let resurfaced = match (candidate.last_attempt_at, parse_timestamp(&candidate.last_seen)) {
+        (Some(attempted), Some(seen)) => {
+            seen - attempted > Duration::seconds(WORKER_RESURFACED_AFTER_SECONDS)
+        }
+        _ => false,
+    };
+    newer_fixer || resurfaced
+}
+
+fn candidate_is_final_no_patch(candidate: &WorkerCandidate) -> bool {
+    // A diagnosis that asks for a source checkout is an open request, not a verdict.
+    if candidate.rerunnable_source_handoff.is_some() {
+        return false;
+    }
+    candidate.latest_attempt.as_ref().is_some_and(|attempt| {
+        matches!(
+            (attempt.outcome.as_str(), attempt.state.as_str()),
+            ("triage", "ready") | ("impossible", _)
+        )
+    })
+}
+
+fn candidate_is_within_attempt_budget(candidate: &WorkerCandidate, cooldown_seconds: u64) -> bool {
+    if candidate.attempt_count <= 0 {
+        return true;
+    }
+    if candidate_has_new_evidence(candidate) {
+        return true;
+    }
+    if candidate.attempt_count >= WORKER_MAX_ATTEMPTS_PER_ISSUE
+        || candidate_is_final_no_patch(candidate)
+    {
+        return false;
+    }
+    let backoff = (cooldown_seconds as i64)
+        .saturating_mul(1_i64 << (candidate.attempt_count - 1).min(20))
+        .min(WORKER_RETRY_BACKOFF_CAP_SECONDS);
+    candidate
+        .last_attempt_at
+        .is_none_or(|attempted| attempted < Utc::now() - Duration::seconds(backoff))
+}
+
 fn select_worker_candidate(
     candidates: Vec<WorkerCandidate>,
     worker_attempt_cooldown_seconds: u64,
@@ -8178,8 +8264,18 @@ fn select_worker_candidate(
     let cooldown_cutoff = (worker_attempt_cooldown_seconds > 0)
         .then(|| Utc::now() - Duration::seconds(worker_attempt_cooldown_seconds as i64));
     let reviewed_source_families = reviewed_worker_source_families(&candidates);
-    let mut sorted_candidates = candidates.iter().collect::<Vec<_>>();
-    sorted_candidates.sort_by(compare_worker_candidate_priority);
+    let mut sorted_candidates = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate_is_within_attempt_budget(candidate, worker_attempt_cooldown_seconds)
+        })
+        .collect::<Vec<_>>();
+    sorted_candidates.sort_by(|left, right| {
+        // Never-attempted clusters go first inside every tier below.
+        (left.attempt_count > 0)
+            .cmp(&(right.attempt_count > 0))
+            .then_with(|| compare_worker_candidate_priority(left, right))
+    });
     // Source-backed triage handoffs have already reached "bring me the real
     // upstream checkout" and should not sit behind stale retained patch refresh.
     sorted_candidates
@@ -8328,58 +8424,6 @@ fn select_worker_candidate(
                             &reviewed_source_families,
                         )
                 })
-                .map(|candidate| (*candidate).clone())
-        })
-        .or_else(|| {
-            sorted_candidates
-                .iter()
-                .filter(|candidate| {
-                    candidate.has_foreign_reports
-                        && candidate_needs_patch_refresh_outside_reviewed_family(
-                            candidate,
-                            &reviewed_source_families,
-                        )
-                })
-                .min_by(|left, right| compare_worker_candidate_attempt_age(*left, *right))
-                .map(|candidate| (*candidate).clone())
-        })
-        .or_else(|| {
-            sorted_candidates
-                .iter()
-                .filter(|candidate| {
-                    candidate.has_foreign_reports
-                        && candidate_is_available_for_worker(candidate)
-                        && !candidate_is_in_reviewed_source_family(
-                            candidate,
-                            &reviewed_source_families,
-                        )
-                })
-                .min_by(|left, right| compare_worker_candidate_attempt_age(*left, *right))
-                .map(|candidate| (*candidate).clone())
-        })
-        .or_else(|| {
-            sorted_candidates
-                .iter()
-                .filter(|candidate| {
-                    candidate_needs_patch_refresh_outside_reviewed_family(
-                        candidate,
-                        &reviewed_source_families,
-                    )
-                })
-                .min_by(|left, right| compare_worker_candidate_attempt_age(*left, *right))
-                .map(|candidate| (*candidate).clone())
-        })
-        .or_else(|| {
-            sorted_candidates
-                .iter()
-                .filter(|candidate| {
-                    candidate_is_available_for_worker(candidate)
-                        && !candidate_is_in_reviewed_source_family(
-                            candidate,
-                            &reviewed_source_families,
-                        )
-                })
-                .min_by(|left, right| compare_worker_candidate_attempt_age(*left, *right))
                 .map(|candidate| (*candidate).clone())
         })
 }
@@ -8737,6 +8781,7 @@ fn worker_candidate_from_row(row: Row) -> Result<WorkerCandidate> {
         .map(latest_attempt_from_json_value)
         .transpose()?;
     let best_patch_has_upstream_review: bool = row.get(13);
+    let attempt_count: i64 = row.get(14);
     let rerunnable_source_handoff = best_triage
         .as_ref()
         .and_then(rerunnable_source_handoff)
@@ -8758,6 +8803,7 @@ fn worker_candidate_from_row(row: Row) -> Result<WorkerCandidate> {
         last_attempt_at,
         last_attempt_model,
         latest_attempt,
+        attempt_count,
         has_best_triage: best_triage.is_some(),
         best_patch_has_upstream_review,
         rerunnable_source_handoff,
@@ -24673,7 +24719,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_queue_falls_back_to_oldest_recent_attempt_when_everything_is_cooling_down() {
+    fn worker_queue_leases_nothing_when_everything_is_cooling_down() {
         let (_dir, db) = init_test_server_db();
         let connection = sqlite_test_connection(&db);
         let first_issue = sample_crash(
@@ -24748,10 +24794,11 @@ mod tests {
 
         let issue = test_runtime()
             .block_on(next_issue_for_worker(&db, "worker-install", 3600, None))
-            .unwrap()
             .unwrap();
 
-        assert_eq!(issue.id, "issue-older");
+        // The old behaviour leased the oldest recent attempt anyway ("issue-older");
+        // that is what re-ran the same few clusters thousands of times.
+        assert!(issue.is_none());
     }
 
     #[test]
@@ -26801,5 +26848,159 @@ mod tests {
             assert_eq!(after[0].0, "4", "retry must complete the rewrite");
             assert_ne!(before, after);
         });
+    }
+
+    fn selection_candidate(
+        id: &str,
+        score: i64,
+        attempts: i64,
+        last_attempt_age: Duration,
+        outcome: &str,
+        fixer_version: &str,
+    ) -> WorkerCandidate {
+        let last_attempt_at = (attempts > 0).then(|| Utc::now() - last_attempt_age);
+        WorkerCandidate {
+            id: id.to_string(),
+            kind: "investigation".to_string(),
+            package_name: Some(format!("pkg-{id}")),
+            source_package: Some(format!("pkg-{id}")),
+            score,
+            corroboration_count: 1,
+            last_seen: Utc::now().to_rfc3339(),
+            best_patch: None,
+            priority_signals: IssuePrioritySignals::default(),
+            has_foreign_reports: false,
+            last_attempt_at,
+            last_attempt_model: None,
+            latest_attempt: (attempts > 0).then(|| PatchAttempt {
+                cluster_id: id.to_string(),
+                install_id: "worker".to_string(),
+                outcome: outcome.to_string(),
+                state: if outcome == "impossible" { "explained" } else { "ready" }.to_string(),
+                summary: "attempt".to_string(),
+                bundle_path: None,
+                output_path: None,
+                validation_status: None,
+                details: json!({ "worker_fixer_version": fixer_version }),
+                created_at: last_attempt_at.unwrap().to_rfc3339(),
+            }),
+            attempt_count: attempts,
+            has_best_triage: false,
+            best_patch_has_upstream_review: false,
+            rerunnable_source_handoff: None,
+        }
+    }
+
+    #[test]
+    fn worker_selection_prefers_never_attempted_and_stops_retrying_exhausted_clusters() {
+        let current = current_binary_version();
+        // The old code, with every cluster cooling down, re-leased the oldest
+        // attempt: this one, 2,094 times in production.
+        let hammered = selection_candidate("hammered", 900, 2094, Duration::hours(2), "patch", current);
+        let fresh_low = selection_candidate("fresh-low", 120, 0, Duration::zero(), "patch", current);
+        let picked =
+            select_worker_candidate(vec![hammered.clone(), fresh_low], 3600, None).unwrap();
+        assert_eq!(picked.id, "fresh-low", "never-attempted beats a re-run, whatever the score");
+
+        assert!(
+            select_worker_candidate(vec![hammered], 3600, None).is_none(),
+            "an exhausted cluster is not leased again just because nothing else is left"
+        );
+    }
+
+    #[test]
+    fn worker_selection_waits_out_exponential_backoff_and_skips_final_no_patch() {
+        let current = current_binary_version();
+        // 2 attempts: backoff is 2x the 1h cooldown, so 90 min ago is still too soon...
+        let soon = selection_candidate("soon", 500, 2, Duration::minutes(90), "patch", current);
+        assert!(select_worker_candidate(vec![soon], 3600, None).is_none());
+        // ...and 3 h ago is fine.
+        let later = selection_candidate("later", 500, 2, Duration::hours(3), "patch", current);
+        assert_eq!(select_worker_candidate(vec![later], 3600, None).unwrap().id, "later");
+        // A final no-patch diagnosis stays down after its backoff elapsed.
+        let diagnosed = selection_candidate("diag", 500, 1, Duration::days(2), "triage", current);
+        assert!(select_worker_candidate(vec![diagnosed], 3600, None).is_none());
+    }
+
+    #[test]
+    fn worker_selection_retries_final_no_patch_when_evidence_changed() {
+        // The attempt was made by an older fixer than this server: new code, new verdict.
+        let diagnosed = selection_candidate("diag", 500, 5, Duration::days(2), "triage", "0.1.0");
+        assert_eq!(select_worker_candidate(vec![diagnosed], 3600, None).unwrap().id, "diag");
+        // Resurfaced a week after the diagnosis.
+        let mut resurfaced =
+            selection_candidate("res", 500, 5, Duration::days(20), "impossible", current_binary_version());
+        resurfaced.last_seen = Utc::now().to_rfc3339();
+        assert_eq!(select_worker_candidate(vec![resurfaced], 3600, None).unwrap().id, "res");
+    }
+
+    /// Dry run, not a regression test: replays worker selection over a copy of a
+    /// client database, treating each opportunity as a promoted cluster and each
+    /// of its proposals as one attempt. Prints the first ten leases the rule
+    /// would hand out. Run with FIXER_DRYRUN_DB=<copy> and --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn dry_run_worker_selection_on_client_copy() {
+        let path = std::env::var("FIXER_DRYRUN_DB").expect("FIXER_DRYRUN_DB");
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        // FIXER_DRYRUN_ATTEMPTED_ONLY=1 limits the pool to opportunities that
+        // already had proposals, which is what the shared queue offered workers.
+        let min_attempts: i64 = std::env::var("FIXER_DRYRUN_ATTEMPTED_ONLY")
+            .map(|_| 1)
+            .unwrap_or(0);
+        let mut stmt = connection
+            .prepare(
+                "SELECT o.id, o.score, COUNT(p.id), MAX(p.updated_at), o.updated_at
+                 FROM opportunities o LEFT JOIN proposals p ON p.opportunity_id = o.id
+                 WHERE o.score >= 100 GROUP BY o.id
+                 HAVING COUNT(p.id) >= ?1",
+            )
+            .unwrap();
+        let mut candidates = stmt
+            .query_map([min_attempts], |row| {
+                let attempts: i64 = row.get(2)?;
+                let last: Option<String> = row.get(3)?;
+                let age = last
+                    .as_deref()
+                    .and_then(parse_timestamp)
+                    .map(|at| Utc::now() - at)
+                    .unwrap_or_else(Duration::zero);
+                let mut candidate = selection_candidate(
+                    &row.get::<_, i64>(0)?.to_string(),
+                    row.get(1)?,
+                    attempts,
+                    age,
+                    "patch",
+                    current_binary_version(),
+                );
+                candidate.last_seen = row.get(4)?;
+                Ok(candidate)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        println!("candidates (score>=100): {}", candidates.len());
+        let attempts_by_id: std::collections::HashMap<String, i64> = connection
+            .prepare("SELECT opportunity_id, COUNT(*) FROM proposals GROUP BY 1")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?.to_string(), row.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for rank in 1..=10 {
+            let Some(picked) = select_worker_candidate(candidates.clone(), 3600, None) else {
+                println!("{rank:>2}. nothing qualifies");
+                break;
+            };
+            println!(
+                "{rank:>2}. opportunity {:>7} score {:>4} prior attempts {:>5}",
+                picked.id, picked.score, attempts_by_id.get(&picked.id).copied().unwrap_or(0)
+            );
+            candidates.retain(|c| c.id != picked.id);
+        }
     }
 }
