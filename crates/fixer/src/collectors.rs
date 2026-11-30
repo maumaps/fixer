@@ -595,6 +595,7 @@ fn collect_stuck_process_groups(config: &FixerConfig) -> Result<Vec<StuckProcess
     let uptime_seconds = system_uptime_seconds();
     let clock_ticks_per_second = clock_ticks_per_second();
     let mut groups = BTreeMap::<String, Vec<StuckProcessSample>>::new();
+    let mut hung_task_pids: Option<BTreeSet<i32>> = None;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -630,6 +631,16 @@ fn collect_stuck_process_groups(config: &FixerConfig) -> Result<Vec<StuckProcess
             })
             .or_else(|| process_comm(pid))
             .unwrap_or_else(|| "process".to_string());
+        // Kernel threads such as jbd2/*, bch-reclaim/* and kworkers sit in D state
+        // whenever they have nothing to do, for the whole uptime. D state alone is
+        // therefore no signal for them; only the kernel's own hung-task report is.
+        if is_kernel_thread(&status_raw, executable.as_deref(), &comm)
+            && !hung_task_pids
+                .get_or_insert_with(kernel_hung_task_pids)
+                .contains(&pid)
+        {
+            continue;
+        }
         let package_name = executable
             .as_deref()
             .and_then(map_path_to_package)
@@ -691,6 +702,34 @@ fn collect_stuck_process_groups(config: &FixerConfig) -> Result<Vec<StuckProcess
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(result)
+}
+
+/// Pids the kernel itself reported as hung (`INFO: task NAME:PID blocked for
+/// more than N seconds`), plus the task owning the lock they wait on.
+fn kernel_hung_task_pids() -> BTreeSet<i32> {
+    let output = journalctl_output(&[
+        "-k",
+        "-b",
+        "-g",
+        "blocked for more than|is blocked on a mutex",
+        "--no-pager",
+    ]);
+    hung_task_pids_from_kernel_log(&output)
+}
+
+fn hung_task_pids_from_kernel_log(output: &str) -> BTreeSet<i32> {
+    static TASK: OnceLock<Regex> = OnceLock::new();
+    let task_re = TASK.get_or_init(|| Regex::new(r"task (\S+):(\d+)\b").expect("valid task regex"));
+    output
+        .lines()
+        .filter(|line| line.contains("blocked for more than") || line.contains("is blocked on a"))
+        .flat_map(|line| {
+            task_re
+                .captures_iter(line)
+                .filter_map(|captures| captures.get(2)?.as_str().parse::<i32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn system_uptime_seconds() -> f64 {
@@ -764,6 +803,11 @@ fn kernel_thread_package_name(
         .then(current_kernel_image_package_name)
 }
 
+fn is_kernel_thread(status_raw: &str, executable: Option<&Path>, comm: &str) -> bool {
+    executable.is_none()
+        && (status_reports_kernel_thread(status_raw) || looks_like_kernel_thread_name(comm))
+}
+
 fn status_reports_kernel_thread(status_raw: &str) -> bool {
     status_raw.lines().any(|line| {
         let Some((key, value)) = line.split_once(':') else {
@@ -783,6 +827,8 @@ fn looks_like_kernel_thread_name(comm: &str) -> bool {
         || comm.starts_with("migration/")
         || comm.starts_with("watchdog/")
         || comm.starts_with("jbd2/")
+        || comm.starts_with("bch-")
+        || comm.starts_with("bcachefs")
         || comm == "oom_reaper"
 }
 
@@ -1288,7 +1334,20 @@ fn collect_kernel_warnings(config: &FixerConfig, store: &Store) -> Result<usize>
         journal_lines.as_str(),
         "--no-pager",
     ]);
-    extend_unique_log_lines(&mut lines, &mut seen, &warning_output);
+    // A multi-line kernel message (a bcachefs counter dump, a hung-task report)
+    // comes out of journalctl as one prefixed line plus unprefixed continuation
+    // lines. Each continuation line used to become a finding of its own; they
+    // belong to the one entry that started them.
+    let mut continuations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in group_journal_entries(&warning_output) {
+        if seen.insert(entry.header.clone()) {
+            lines.push(entry.header.clone());
+        }
+        continuations
+            .entry(entry.header)
+            .or_default()
+            .extend(entry.continuation);
+    }
 
     let apparmor_output = journalctl_output(&[
         "-k",
@@ -1314,6 +1373,13 @@ fn collect_kernel_warnings(config: &FixerConfig, store: &Store) -> Result<usize>
         let artifact = kernel_warning_artifact_from_line(&line);
         let mut details = serde_json::Map::new();
         details.insert("line".to_string(), json!(line));
+        if let Some(continuation) = continuations.get(&line).filter(|c| !c.is_empty()) {
+            details.insert("continuation_line_count".to_string(), json!(continuation.len()));
+            details.insert(
+                "continuation_sample".to_string(),
+                json!(continuation.iter().take(8).collect::<Vec<_>>()),
+            );
+        }
         if let Some(artifact) = &artifact {
             details.insert("kernel_module".to_string(), json!(artifact.name));
             details.insert("kernel_module_path".to_string(), json!(artifact.path));
@@ -2555,6 +2621,37 @@ fn extend_unique_log_lines(lines: &mut Vec<String>, seen: &mut BTreeSet<String>,
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalEntry {
+    header: String,
+    continuation: Vec<String>,
+}
+
+/// Splits `journalctl` text output into entries: a line that starts with the
+/// journal prefix (`<month> <day> <time> <host> <unit>: `, in any locale) opens
+/// an entry, any other line continues the previous one. Continuation lines
+/// before the first prefixed line belong to an entry cut off by `-n`, and are
+/// dropped.
+fn group_journal_entries(output: &str) -> Vec<JournalEntry> {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    let header_re = HEADER.get_or_init(|| {
+        Regex::new(r"^\S+\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+:\s")
+            .expect("valid journal header regex")
+    });
+    let mut entries: Vec<JournalEntry> = Vec::new();
+    for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if header_re.is_match(line) {
+            entries.push(JournalEntry {
+                header: line.to_string(),
+                continuation: Vec::new(),
+            });
+        } else if let Some(last) = entries.last_mut() {
+            last.continuation.push(line.to_string());
+        }
+    }
+    entries
+}
+
 fn kernel_warning_identity(line: &str) -> String {
     let line = line.trim();
     let message = line
@@ -2575,7 +2672,18 @@ fn stable_kernel_warning_identity_message(message: &str) -> String {
     let message = normalize_numeric_kernel_warning_field(&message, "device not accepting address ");
     let message = normalize_numeric_kernel_warning_field(&message, " ch ");
     let message = normalize_nouveau_fifo_channel(&message);
+    let message = normalize_task_pids(&message);
     normalize_bracketed_numeric_values(&message)
+}
+
+/// `INFO: task kworker/21:0:1788682 blocked ...` and `... owned by task
+/// bch-reclaim/1fb:2514.` name the task with its pid, which differs on every
+/// report of the same hang.
+fn normalize_task_pids(message: &str) -> String {
+    static TASK: OnceLock<Regex> = OnceLock::new();
+    TASK.get_or_init(|| Regex::new(r"(task \S+):\d+\b").expect("valid task pid regex"))
+        .replace_all(message, "$1:<pid>")
+        .into_owned()
 }
 
 fn stable_i915_atomic_update_failure_message(message: &str) -> Option<String> {
@@ -8867,6 +8975,7 @@ mod tests {
         normalize_oom_task_memcg_target, normalize_perf_symbol,
         normalize_stuck_process_target_name, oom_cgroup_package_candidates, package_lookup_path,
         package_lookup_path_is_dpkg_candidate, parse_apparmor_denial, parse_coredump_info,
+        group_journal_entries, hung_task_pids_from_kernel_log, is_kernel_thread,
         parse_desktop_graphics_session_failure, parse_dkms_status_line,
         parse_go_binary_source_hint, parse_go_binary_source_hint_from_bytes, parse_ini_sections,
         parse_interpreter_command_hints, parse_kernel_oom_kill_events,
@@ -10848,5 +10957,73 @@ Nov 30 22:31:50 host systemd-coredump[2115173]: Process 2115165 (postgres) of us
         let event = parse_desktop_graphics_session_failure(&with_kwin).unwrap();
         assert_eq!(event.crashed_processes, vec!["kwin_wayland".to_string()]);
         assert_eq!(event.crash_lines.len(), 1);
+    }
+
+    #[test]
+    fn multiline_kernel_dump_is_one_entry_with_continuations() {
+        // Shape of a real bcachefs counter dump as journalctl prints it: one
+        // prefixed line, then unprefixed rows. Host name replaced, rows shortened.
+        let output = "\
+Nov 30 21:00:01 host kernel: bcachefs (nvme0n1p2): counters since mount:\n\
+accounting_key_to_wb_slowpath:        0        0        4       24\n\
+data_read:        201424        86360        51840\n\
+btree_node_read:     5      2\n\
+Nov 30 21:00:02 host kernel: overlayfs: failed to set xattr on upper\n";
+        let entries = group_journal_entries(output);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].header.ends_with("counters since mount:"));
+        assert_eq!(entries[0].continuation.len(), 3);
+        assert!(entries[1].continuation.is_empty());
+
+        // A window cut by -n can start mid-dump: orphan rows are dropped.
+        let cut = "data_read:   1   2\nNov 30 21:00:02 host kernel: overlayfs: failed to set xattr on upper\n";
+        assert_eq!(group_journal_entries(cut).len(), 1);
+        // Non-English month still opens an entry.
+        assert_eq!(
+            group_journal_entries("ліс 29 22:53:39 host kernel: INFO: task x:1 blocked for more than 120 seconds.\n")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hung_task_reports_of_the_same_hang_share_one_identity() {
+        // Real lines from one stall, 16 minutes apart, different task pids.
+        let first = "ліс 29 22:37:32 host kernel: INFO: task kworker/4:2:333702 blocked for more than 120 seconds.";
+        let second = "ліс 29 22:53:39 host kernel: INFO: task kworker/4:2:1788682 blocked for more than 120 seconds.";
+        assert_eq!(kernel_warning_identity(first), kernel_warning_identity(second));
+        assert_eq!(
+            kernel_warning_identity(
+                "ліс 29 22:53:39 host kernel: INFO: task kworker/21:0:1788682 is blocked on a mutex likely owned by task bch-reclaim/1fb:2514."
+            ),
+            "INFO: task kworker/21:0:<pid> is blocked on a mutex likely owned by task bch-reclaim/1fb:<pid>."
+        );
+        // A different task stays a different finding.
+        assert_ne!(
+            kernel_warning_identity(first),
+            kernel_warning_identity("ліс 29 22:53:39 host kernel: INFO: task jbd2/nvme1n1p2-8:900 blocked for more than 120 seconds.")
+        );
+    }
+
+    #[test]
+    fn idle_kernel_threads_are_not_stuck_processes_unless_the_kernel_reported_a_hang() {
+        // Status shape of a real jbd2 thread that had been in D state since boot.
+        let jbd2 = "Name:\tjbd2/nvme1n1p2-8\nState:\tD (disk sleep)\nTgid:\t900\nPid:\t900\nKthread:\t1\n";
+        assert!(is_kernel_thread(jbd2, None, "jbd2/nvme1n1p2-8"));
+        assert!(is_kernel_thread("State:\tD (disk sleep)\n", None, "bch-reclaim/1fb"));
+        assert!(is_kernel_thread("State:\tD (disk sleep)\n", None, "bch-reconcile/1fb"));
+        // A user process in D state, and a process with an executable, stay candidates.
+        assert!(!is_kernel_thread("State:\tD\n", None, "rsync"));
+        assert!(!is_kernel_thread(jbd2, Some(Path::new("/usr/bin/rsync")), "rsync"));
+
+        // The hung-task report names the blocked task and the lock owner (real lines).
+        let log = "\
+ліс 29 22:53:39 host kernel: INFO: task kworker/21:0:1788682 is blocked on a mutex likely owned by task bch-reclaim/1fb:2514.\n\
+ліс 29 22:53:39 host kernel: INFO: task kworker/21:0:1788682 blocked for more than 120 seconds.\n\
+ліс 29 22:55:00 host kernel: random task a:77 unrelated line\n";
+        let pids = hung_task_pids_from_kernel_log(log);
+        assert!(pids.contains(&1788682));
+        assert!(pids.contains(&2514), "the lock owner is part of the hang");
+        assert!(!pids.contains(&77));
     }
 }

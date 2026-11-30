@@ -26,8 +26,17 @@ struct WarningPruneCandidate {
     has_proposals: bool,
 }
 
+/// Every real kernel warning is stored with its journal prefix
+/// (`... kernel: message`). A summary without one is the continuation line of a
+/// multi-line message (counter table rows, task lists) that older collectors
+/// stored as a finding of its own.
+fn stored_kernel_warning_is_continuation_line(summary: &str) -> bool {
+    !summary.contains(" kernel: ") && !summary.starts_with("kernel: ")
+}
+
 fn stored_kernel_warning_is_low_signal(summary: &str, details_json: &str) -> bool {
-    summary.contains("callbacks suppressed")
+    stored_kernel_warning_is_continuation_line(summary)
+        || summary.contains("callbacks suppressed")
         || details_json.contains("callbacks suppressed")
         || stored_kernel_warning_is_register_dump(summary)
         || stored_kernel_warning_is_trace_context(summary)
@@ -3193,5 +3202,38 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(fingerprints, vec!["keep-me"]);
         assert_eq!(store.status().unwrap().opportunities, 1);
+    }
+
+    #[test]
+    fn prunes_stored_continuation_lines_of_multiline_kernel_messages() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fixer.sqlite")).unwrap();
+        // Shapes of real rows: counter-table rows and task lists stored with no
+        // journal prefix, next to the prefixed header that really was a warning.
+        for (fingerprint, summary) in [
+            ("row-a", "accounting_key_to_wb_slowpath:        0        0        4        24"),
+            ("row-b", "data_read:        201424        86360        51840"),
+            ("row-c", "ffff8f14005ae820 bch2_btree_key_cache_journal_flush [bcachefs]"),
+            (
+                "header",
+                "Nov 29 22:53:39 host kernel: INFO: task kworker/21:0:1788682 blocked for more than 120 seconds.",
+            ),
+        ] {
+            store
+                .record_finding(&FindingInput {
+                    kind: "warning".to_string(),
+                    title: "Kernel warning".to_string(),
+                    severity: "medium".to_string(),
+                    fingerprint: fingerprint.to_string(),
+                    summary: summary.to_string(),
+                    details: json!({"line": summary}),
+                    artifact: None,
+                    repo_root: None,
+                    ecosystem: None,
+                })
+                .unwrap();
+        }
+        store.prune_low_signal_kernel_warning_findings().unwrap();
+        assert_eq!(store.count("findings").unwrap(), 1);
     }
 }
