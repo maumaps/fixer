@@ -2115,17 +2115,24 @@ impl Store {
     }
 
     /// Drop dbus-wedge findings (live or journal-only) that this cycle did not
-    /// re-observe, i.e. the wedge is gone and its journal evidence aged out.
-    pub fn prune_dbus_wedge_findings(&self, current_fingerprints: &[String]) -> Result<()> {
+    /// re-observe AND that were last seen before `not_seen_since`. A wedge that
+    /// has cleared (the client was restarted) is the incident the finding
+    /// exists to report, so it must outlive the wedge by a retention window.
+    pub fn prune_dbus_wedge_findings(
+        &self,
+        current_fingerprints: &[String],
+        not_seen_since: &str,
+    ) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "
             SELECT id, fingerprint
             FROM findings
             WHERE kind = 'investigation'
               AND json_extract(details_json, '$.subsystem') = 'dbus-wedge'
+              AND last_seen < ?1
             ",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([not_seen_since], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let findings = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2137,6 +2144,18 @@ impl Store {
             self.delete_finding_cascade(finding_id)?;
         }
         Ok(())
+    }
+
+    pub fn finding_exists_by_fingerprint(&self, fingerprint: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM findings WHERE fingerprint = ?1",
+                [fingerprint],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn prune_stuck_process_investigation_findings(

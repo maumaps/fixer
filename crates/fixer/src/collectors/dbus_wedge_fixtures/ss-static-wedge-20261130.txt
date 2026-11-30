@@ -1,0 +1,3 @@
+Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+u_str ESTAB 224444 0 * 1738472836 * 1738464921 users:(("plasmashell",pid=526691,fd=6))
+u_str ESTAB 0 0 /run/user/1000/bus 1738464921 * 1738472836 users:(("dbus-broker",pid=4489,fd=127))

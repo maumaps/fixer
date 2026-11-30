@@ -1,3 +1,15 @@
+fixer (0.257.0-1) unstable; urgency=medium
+
+  * Keep a D-Bus wedge finding for seven days after the wedged client is
+    restarted. It used to be deleted on the next collection cycle, so the
+    incident and its captured stack were lost before a fix could be
+    proposed.
+  * Record the finding again when only its cooldown checkpoint survived.
+  * Detect wedged clients on private buses, not only the session and
+    system bus paths.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Mon, 30 Nov 2026 21:27:07 +0400
+
 fixer (0.256.0-1) unstable; urgency=medium
 
   * Investigate D-Bus connections that stop being read. A wedged client

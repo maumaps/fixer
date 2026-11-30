@@ -36,6 +36,8 @@ const QT_NOTIFIER_LINE: &str =
 const SS_TIMEOUT_SECONDS: u64 = 10;
 const JOURNAL_TAIL_LINES: &str = "200";
 const JOURNAL_ONLY_WINDOW_HOURS: i64 = 6;
+/// How long a finding whose wedge has cleared stays visible.
+const FINDING_RETENTION_DAYS: i64 = 7;
 const BROKER_COMMS: [&str; 2] = ["dbus-broker", "dbus-daemon"];
 
 // ---------------------------------------------------------------------------
@@ -99,13 +101,6 @@ pub(super) fn parse_ss_unix_sockets(raw: &str) -> Vec<SsUnixSocket> {
     sockets
 }
 
-fn is_bus_socket_path(path: &str) -> bool {
-    path == "/run/dbus/system_bus_socket"
-        || (path.starts_with("/run/user/")
-            && path.ends_with("/bus")
-            && path.matches('/').count() == 4)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BusConnectionSample {
     pub pid: i32,
@@ -118,13 +113,16 @@ pub(super) struct BusConnectionSample {
     pub broker_send_q: u64,
 }
 
-/// Pair client sockets with broker-side sockets bound to a bus path.
+/// Pair client sockets with broker-side sockets bound to a bus address. Any
+/// listening address counts, not just the session/system bus paths: private
+/// buses (dbus-run-session, containers, flatpak) wedge the same way. A client
+/// socket is unbound (`*`); the broker's accepted socket carries the address.
 pub(super) fn bus_connections(sockets: &[SsUnixSocket]) -> Vec<BusConnectionSample> {
     let brokers = sockets
         .iter()
         .filter(|s| {
             s.state == "ESTAB"
-                && is_bus_socket_path(&s.local_address)
+                && s.local_address != "*"
                 && s.processes
                     .iter()
                     .any(|(comm, _, _)| BROKER_COMMS.contains(&comm.as_str()))
@@ -133,7 +131,7 @@ pub(super) fn bus_connections(sockets: &[SsUnixSocket]) -> Vec<BusConnectionSamp
         .collect::<BTreeMap<_, _>>();
     let mut result = Vec::new();
     for client in sockets {
-        if client.state != "ESTAB" || is_bus_socket_path(&client.local_address) {
+        if client.state != "ESTAB" || client.local_address != "*" {
             continue;
         }
         let Some(broker) = brokers.get(&client.peer_inode) else {
@@ -478,6 +476,27 @@ fn broker_journal() -> String {
     ])
 }
 
+/// The finding fingerprint to keep when a capture for `state_key` is still in
+/// its cooldown. The checkpoint only suppresses re-capture while its finding is
+/// stored: a deleted finding with a live checkpoint would stay lost for the
+/// whole cooldown.
+fn checkpointed_finding(
+    store: &Store,
+    state_key: &str,
+    cooldown_seconds: u64,
+) -> Result<Option<String>> {
+    let Some(checkpoint) = store.get_local_state::<RunawayInvestigationCheckpoint>(state_key)?
+    else {
+        return Ok(None);
+    };
+    if investigation_cooldown_active(&checkpoint.captured_at, cooldown_seconds)
+        && store.finding_exists_by_fingerprint(&checkpoint.finding_fingerprint)?
+    {
+        return Ok(Some(checkpoint.finding_fingerprint));
+    }
+    Ok(None)
+}
+
 fn dbus_wedge_state_key(source_fingerprint: &str) -> String {
     format!("dbus-wedge-investigation:{source_fingerprint}")
 }
@@ -559,7 +578,8 @@ pub(super) fn collect_dbus_wedge_investigations(
     }
     current.sort();
     current.dedup();
-    store.prune_dbus_wedge_findings(&current)?;
+    let keep_after = (Utc::now() - ChronoDuration::days(FINDING_RETENTION_DAYS)).to_rfc3339();
+    store.prune_dbus_wedge_findings(&current, &keep_after)?;
     Ok(count)
 }
 
@@ -591,16 +611,15 @@ fn record_live_wedge(
     let source_fp = live_source_fingerprint(&exe_str, &classification.signature);
     let fingerprint = live_finding_fingerprint(&exe_str, &classification.signature);
     let state_key = dbus_wedge_state_key(&source_fp);
-    if let Some(checkpoint) = store.get_local_state::<RunawayInvestigationCheckpoint>(&state_key)? {
-        if investigation_cooldown_active(
-            &checkpoint.captured_at,
-            config.service.dbus_wedge_investigation_cooldown_seconds,
-        ) {
-            return Ok(Some(RunawayInvestigationOutcome {
-                finding_fingerprint: checkpoint.finding_fingerprint,
-                created: false,
-            }));
-        }
+    if let Some(finding_fingerprint) = checkpointed_finding(
+        store,
+        &state_key,
+        config.service.dbus_wedge_investigation_cooldown_seconds,
+    )? {
+        return Ok(Some(RunawayInvestigationOutcome {
+            finding_fingerprint,
+            created: false,
+        }));
     }
 
     let capture_timestamp = now_rfc3339();
@@ -875,16 +894,15 @@ fn record_journal_only(
     let uid = impact.quota_uids.first().cloned().unwrap_or_default();
     let fingerprint = journal_only_fingerprint(signature, &uid, &comms);
     let state_key = dbus_wedge_state_key(&fingerprint);
-    if let Some(checkpoint) = store.get_local_state::<RunawayInvestigationCheckpoint>(&state_key)? {
-        if investigation_cooldown_active(
-            &checkpoint.captured_at,
-            config.service.dbus_wedge_investigation_cooldown_seconds,
-        ) {
-            return Ok(Some(RunawayInvestigationOutcome {
-                finding_fingerprint: checkpoint.finding_fingerprint,
-                created: false,
-            }));
-        }
+    if let Some(finding_fingerprint) = checkpointed_finding(
+        store,
+        &state_key,
+        config.service.dbus_wedge_investigation_cooldown_seconds,
+    )? {
+        return Ok(Some(RunawayInvestigationOutcome {
+            finding_fingerprint,
+            created: false,
+        }));
     }
     let target_library = if comms.is_empty() {
         None
@@ -1081,7 +1099,10 @@ mod tests {
         );
         assert_eq!(
             parse_dpkg_search_line("libqt6dbus6: /usr/lib/libQt6DBus.so.6"),
-            Some(("libqt6dbus6".to_string(), PathBuf::from("/usr/lib/libQt6DBus.so.6")))
+            Some((
+                "libqt6dbus6".to_string(),
+                PathBuf::from("/usr/lib/libQt6DBus.so.6")
+            ))
         );
         assert_eq!(
             parse_dpkg_search_line("dpkg-query: no path found matching pattern"),
@@ -1169,11 +1190,88 @@ mod tests {
         store.record_finding(&mk("gone")).unwrap();
         assert_eq!(store.count_opportunities(None).unwrap(), 2);
         store
-            .prune_dbus_wedge_findings(&["keep".to_string()])
+            .prune_dbus_wedge_findings(&["keep".to_string()], "9999-01-01T00:00:00+00:00")
             .unwrap();
         let left = store.list_findings("investigation").unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].fingerprint, "keep");
         assert_eq!(store.count_opportunities(None).unwrap(), 1);
+    }
+
+    // 2026-11-30: plasmashell wedged with a full, static kernel buffer. The
+    // queue never grew between samples and the broker side held nothing.
+    const SS_STATIC_WEDGE: &str = include_str!("dbus_wedge_fixtures/ss-static-wedge-20261130.txt");
+
+    #[test]
+    fn detects_a_static_full_queue_with_an_empty_broker_send_queue() {
+        let sample = connections(SS_STATIC_WEDGE);
+        assert_eq!(sample.len(), 1);
+        assert_eq!((sample[0].recv_q, sample[0].broker_send_q), (224444, 0));
+        let wedges = select_dbus_wedges(&sample, &sample, 65536);
+        assert_eq!(wedges.len(), 1);
+        assert_eq!(wedges[0].pid, 526691);
+        assert_eq!(wedges[0].recv_q_samples, [224444, 224444]);
+        assert_eq!(wedges[0].bus_path, "/run/user/1000/bus");
+    }
+
+    fn wedge_finding(fp: &str) -> FindingInput {
+        FindingInput {
+            kind: "investigation".to_string(),
+            title: "D-Bus connection not read by plasmashell".to_string(),
+            severity: "high".to_string(),
+            fingerprint: fp.to_string(),
+            summary: "s".to_string(),
+            details: json!({"subsystem": DBUS_WEDGE_INVESTIGATION_SUBSYSTEM}),
+            artifact: None,
+            repo_root: None,
+            ecosystem: None,
+        }
+    }
+
+    #[test]
+    fn a_cleared_wedge_finding_survives_until_the_retention_window_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("f.sqlite3")).unwrap();
+        store.record_finding(&wedge_finding("cleared")).unwrap();
+        // Wedge gone (empty current set), finding seen just now: keep it.
+        let cutoff = (Utc::now() - ChronoDuration::days(FINDING_RETENTION_DAYS)).to_rfc3339();
+        store.prune_dbus_wedge_findings(&[], &cutoff).unwrap();
+        assert_eq!(store.list_findings("investigation").unwrap().len(), 1);
+        // Past the window it goes.
+        let future = (Utc::now() + ChronoDuration::days(1)).to_rfc3339();
+        store.prune_dbus_wedge_findings(&[], &future).unwrap();
+        assert!(store.list_findings("investigation").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_finding_is_not_suppressed_by_its_cooldown_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("f.sqlite3")).unwrap();
+        store.record_finding(&wedge_finding("fp1")).unwrap();
+        store
+            .set_local_state(
+                "k",
+                &RunawayInvestigationCheckpoint {
+                    captured_at: now_rfc3339(),
+                    finding_fingerprint: "fp1".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            checkpointed_finding(&store, "k", 3600).unwrap().as_deref(),
+            Some("fp1")
+        );
+        let future = (Utc::now() + ChronoDuration::days(1)).to_rfc3339();
+        store.prune_dbus_wedge_findings(&[], &future).unwrap();
+        assert_eq!(checkpointed_finding(&store, "k", 3600).unwrap(), None);
+    }
+
+    #[test]
+    fn detects_a_wedged_client_on_a_private_bus_address() {
+        let text = SS_STATIC_WEDGE.replace("/run/user/1000/bus", "/tmp/dbus-AbCdEf0123");
+        let sample = connections(&text);
+        assert_eq!(sample.len(), 1);
+        assert_eq!(sample[0].bus_path, "/tmp/dbus-AbCdEf0123");
+        assert_eq!(select_dbus_wedges(&sample, &sample, 65536).len(), 1);
     }
 }
