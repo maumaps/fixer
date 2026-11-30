@@ -206,6 +206,27 @@ impl Store {
             );
             ",
         )?;
+        // validation_runs grew columns after the first release. Added in place,
+        // so an older binary keeps reading and writing the same table.
+        for (column, definition) in [
+            ("proposal_id", "INTEGER"),
+            ("started_at", "TEXT"),
+            ("finished_at", "TEXT"),
+            ("exit_status", "INTEGER"),
+            ("reason", "TEXT"),
+        ] {
+            let present = self
+                .conn
+                .prepare("PRAGMA table_info(validation_runs)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .any(|name| name.is_ok_and(|name| name == column));
+            if !present {
+                self.conn.execute(
+                    &format!("ALTER TABLE validation_runs ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1280,13 +1301,160 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_validation_run(
+        &self,
+        opportunity_id: i64,
+        proposal_id: Option<i64>,
+        command: &str,
+        status: &str,
+        reason: Option<&str>,
+        exit_status: Option<i32>,
+        started_at: &str,
+        finished_at: &str,
+        excerpt: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "
+            INSERT INTO validation_runs
+                (opportunity_id, command, status, output, created_at,
+                 proposal_id, started_at, finished_at, exit_status, reason)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?5, ?8, ?9)
+            ",
+            params![
+                opportunity_id,
+                command,
+                status,
+                excerpt,
+                finished_at,
+                proposal_id,
+                started_at,
+                exit_status,
+                reason
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The most recent failed validation of an opportunity: what the next
+    /// propose attempt should know about why the last diff did not work.
+    pub fn latest_failed_validation(
+        &self,
+        opportunity_id: i64,
+    ) -> Result<Option<(String, Option<String>, String)>> {
+        self.conn
+            .query_row(
+                "
+                SELECT command, reason, output FROM validation_runs
+                WHERE id = (
+                    SELECT MAX(id) FROM validation_runs
+                    WHERE opportunity_id = ?1 AND status IN ('passed', 'failed')
+                ) AND status = 'failed'
+                ",
+                [opportunity_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The newest validation run recorded for one proposal. This is the only
+    /// source of the verdict that is published: it is written by the daemon,
+    /// never read back from the proposal bundle, which the lease user owns.
+    pub fn latest_validation_for_proposal(
+        &self,
+        proposal_id: i64,
+    ) -> Result<Option<ValidationRecord>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, opportunity_id, command, status, output, created_at,
+                   proposal_id, started_at, finished_at, exit_status, reason
+            FROM validation_runs
+            WHERE proposal_id = ?1
+            ORDER BY id DESC LIMIT 1
+            ",
+        )?;
+        let mut rows = stmt.query_map([proposal_id], |row| {
+            Ok(ValidationRecord {
+                id: row.get(0)?,
+                opportunity_id: row.get(1)?,
+                command: row.get(2)?,
+                status: row.get(3)?,
+                output: row.get(4)?,
+                created_at: row.get(5)?,
+                proposal_id: row.get(6)?,
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
+                exit_status: row.get(9)?,
+                reason: row.get(10)?,
+            })
+        })?;
+        rows.next().transpose().map_err(Into::into)
+    }
+
+    /// Proposals of an opportunity that were interrupted while being validated.
+    pub fn list_pending_validation_proposals(
+        &self,
+        opportunity_id: i64,
+    ) -> Result<Vec<ProposalRecord>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, opportunity_id, engine, state, bundle_path, output_path, created_at, updated_at
+            FROM proposals
+            WHERE opportunity_id = ?1 AND engine = 'codex' AND state = 'validation_pending'
+            ORDER BY created_at ASC
+            ",
+        )?;
+        let rows = stmt.query_map([opportunity_id], |row| {
+            Ok(ProposalRecord {
+                id: row.get(0)?,
+                opportunity_id: row.get(1)?,
+                engine: row.get(2)?,
+                state: row.get(3)?,
+                bundle_path: PathBuf::from(row.get::<_, String>(4)?),
+                output_path: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// The newest proposal row that owns a bundle directory.
+    pub fn proposal_for_bundle(&self, bundle_path: &Path) -> Result<Option<ProposalRecord>> {
+        self.conn
+            .query_row(
+                "
+                SELECT id, opportunity_id, engine, state, bundle_path, output_path, created_at, updated_at
+                FROM proposals WHERE bundle_path = ?1 ORDER BY id DESC LIMIT 1
+                ",
+                [bundle_path.to_string_lossy().to_string()],
+                |row| {
+                    Ok(ProposalRecord {
+                        id: row.get(0)?,
+                        opportunity_id: row.get(1)?,
+                        engine: row.get(2)?,
+                        state: row.get(3)?,
+                        bundle_path: PathBuf::from(row.get::<_, String>(4)?),
+                        output_path: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn list_validations(&self, opportunity_id: i64) -> Result<Vec<ValidationRecord>> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, opportunity_id, command, status, output, created_at
+            SELECT id, opportunity_id, command, status, output, created_at,
+                   proposal_id, started_at, finished_at, exit_status, reason
             FROM validation_runs
             WHERE opportunity_id = ?1
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             ",
         )?;
         let rows = stmt.query_map([opportunity_id], |row| {
@@ -1297,6 +1465,11 @@ impl Store {
                 status: row.get(3)?,
                 output: row.get(4)?,
                 created_at: row.get(5)?,
+                proposal_id: row.get(6)?,
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
+                exit_status: row.get(9)?,
+                reason: row.get(10)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()

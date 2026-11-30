@@ -19,6 +19,75 @@ pub struct FixerConfig {
     pub privacy: PrivacyConfig,
     #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
+    pub validation: ValidationConfig,
+}
+
+/// Automatic validation of proposals that carry a source diff: apply the diff
+/// to the pristine source and build it in a transient systemd sandbox
+/// (see `validation.rs`). Defaults are deliberately conservative.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationConfig {
+    /// Master switch for automatic validation (`fixer validate` still works).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `MemoryMax=` of the build unit.
+    #[serde(default = "default_validation_memory_max")]
+    pub memory_max: String,
+    /// `CPUQuota=` of the build unit (200% = two cores).
+    #[serde(default = "default_validation_cpu_quota")]
+    pub cpu_quota: String,
+    /// `TasksMax=` of the build unit.
+    #[serde(default = "default_validation_tasks_max")]
+    pub tasks_max: u64,
+    /// `RuntimeMaxSec=` of each sandboxed step; the build is killed after this.
+    #[serde(default = "default_validation_wall_seconds")]
+    pub wall_seconds: u64,
+    /// How long to wait for another validation to finish before giving up with
+    /// `skipped` (only one validation runs at a time).
+    #[serde(default = "default_validation_lock_wait_seconds")]
+    pub lock_wait_seconds: u64,
+    /// Bound on the log excerpt kept in the database and shown to the next attempt.
+    #[serde(default = "default_validation_log_excerpt_bytes")]
+    pub log_excerpt_bytes: usize,
+}
+
+impl Default for ValidationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            memory_max: default_validation_memory_max(),
+            cpu_quota: default_validation_cpu_quota(),
+            tasks_max: default_validation_tasks_max(),
+            wall_seconds: default_validation_wall_seconds(),
+            lock_wait_seconds: default_validation_lock_wait_seconds(),
+            log_excerpt_bytes: default_validation_log_excerpt_bytes(),
+        }
+    }
+}
+
+fn default_validation_memory_max() -> String {
+    "4G".to_string()
+}
+
+fn default_validation_cpu_quota() -> String {
+    "200%".to_string()
+}
+
+fn default_validation_tasks_max() -> u64 {
+    1024
+}
+
+fn default_validation_wall_seconds() -> u64 {
+    900
+}
+
+fn default_validation_lock_wait_seconds() -> u64 {
+    60
+}
+
+fn default_validation_log_excerpt_bytes() -> usize {
+    12 * 1024
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +323,7 @@ impl Default for FixerConfig {
             participation: ParticipationConfig::default(),
             privacy: PrivacyConfig::default(),
             server: ServerConfig::default(),
+            validation: ValidationConfig::default(),
         }
     }
 }

@@ -130,10 +130,24 @@ pub fn create_proposal_with_prior_patch(
             &job.bundle_dir,
             Some(&job.output_path),
         )?;
+        let _ = attach_prior_validation_failure(
+            store,
+            opportunity.id,
+            &job.bundle_dir.join("evidence.json"),
+            &job.prompt_path,
+        );
         let status = execute_codex_job(config, &job)
             .or_else(|error| record_failed_codex_job(&job, "runtime", Some(error.to_string())))?;
         let stored_state = stored_proposal_state(&status, &job.bundle_dir);
         record_codex_provider_outcome(store, config, &stored_state)?;
+        let stored_state = crate::validation::validate_ready_proposal(
+            store,
+            config,
+            opportunity.id,
+            Some(proposal.id),
+            &job.bundle_dir,
+            &stored_state,
+        )?;
         return store.update_proposal_state(
             proposal.id,
             &stored_state,
@@ -240,6 +254,134 @@ pub fn stored_proposal_state(status: &CodexJobStatus, bundle_dir: &Path) -> Stri
     status.state.clone()
 }
 
+/// What validation needs from a finished proposal bundle: the full (not
+/// truncated) source diff, the proposal's workspace snapshot, and the pristine
+/// source it was taken from. `None` when the proposal has no source diff.
+#[derive(Debug, Clone)]
+pub struct ProposalDiffInput {
+    pub diff: String,
+    pub workspace_root: PathBuf,
+    pub source_workspace_root: Option<PathBuf>,
+}
+
+/// Accepts a path read from `evidence.json` (which the lease user can rewrite)
+/// only if root may safely touch it: absolute, no `..`, canonical form equal to
+/// its spelling (so no symlink component anywhere), and inside one of the
+/// directories the daemon itself owns. Returns the canonical path.
+pub fn trusted_evidence_path(path: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!(
+            "evidence path {} is not an absolute path without `..`",
+            path.display()
+        ));
+    }
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("evidence path {} cannot be resolved", path.display()))?;
+    for root in allowed_roots {
+        let Ok(root_canonical) = fs::canonicalize(root) else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&root_canonical) else {
+            continue;
+        };
+        // A symlink anywhere below the root makes the spelling differ from the
+        // canonical form. The root itself may be reached through its own
+        // spelling or its canonical one (e.g. /var/lib behind a link).
+        if path == root_canonical.join(relative) || path == root.join(relative) {
+            return Ok(canonical);
+        }
+        return Err(anyhow!(
+            "evidence path {} goes through a symlink",
+            path.display()
+        ));
+    }
+    Err(anyhow!(
+        "evidence path {} is outside the directories Fixer owns",
+        path.display()
+    ))
+}
+
+/// `bundle_dir` and `source_roots` come from daemon-owned state (the proposal
+/// row, the state dir, the opportunity row); only the paths inside
+/// `evidence.json` are untrusted and are checked against them. The proposal
+/// workspace must be exactly `<bundle>/workspace`; the pristine source must be
+/// under one of `source_roots`, else it is ignored.
+pub fn proposal_diff_input(
+    bundle_dir: &Path,
+    source_roots: &[PathBuf],
+) -> Result<Option<ProposalDiffInput>> {
+    let evidence: Value = serde_json::from_slice(&fs::read(bundle_dir.join("evidence.json"))?)?;
+    let workspace_root = evidence
+        .get("workspace")
+        .and_then(|value| value.get("repo_root"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let Some(workspace_root) = workspace_root.filter(|root| root.exists()) else {
+        return Ok(None);
+    };
+    let bundle_workspace = fs::canonicalize(bundle_dir)
+        .with_context(|| format!("bundle {} cannot be resolved", bundle_dir.display()))?
+        .join("workspace");
+    let workspace_root = trusted_evidence_path(&workspace_root, &[bundle_workspace.clone()])?;
+    if workspace_root != bundle_workspace {
+        return Err(anyhow!(
+            "evidence workspace {} is not the bundle workspace",
+            workspace_root.display()
+        ));
+    }
+    let source_workspace_root = source_workspace_root_from_bundle(bundle_dir)
+        .and_then(|path| trusted_evidence_path(&path, source_roots).ok());
+    let git_add_paths = read_text(&bundle_dir.join("codex-output.txt"))
+        .map(|raw| extract_git_add_paths_from_response(&raw))
+        .unwrap_or_default();
+    let diff = match render_public_session_git_diff(&workspace_root, &git_add_paths)? {
+        Some(diff) => Some(diff),
+        None => render_public_session_diff(
+            source_workspace_root.as_deref(),
+            Some(&workspace_root),
+            &git_add_paths,
+        )?,
+    };
+    Ok(diff
+        .filter(|diff| !diff.trim().is_empty())
+        .map(|diff| ProposalDiffInput {
+            diff,
+            workspace_root,
+            source_workspace_root,
+        }))
+}
+
+/// Gives the next attempt the reason the previous diff failed validation: in
+/// `evidence.json` (`prior_validation_failure`) and as a paragraph in the prompt.
+pub fn attach_prior_validation_failure(
+    store: &Store,
+    opportunity_id: i64,
+    evidence_path: &Path,
+    prompt_path: &Path,
+) -> Result<()> {
+    let Some((command, reason, excerpt)) = store.latest_failed_validation(opportunity_id)? else {
+        return Ok(());
+    };
+    let mut evidence: Value = serde_json::from_slice(&fs::read(evidence_path)?)?;
+    evidence["prior_validation_failure"] = json!({
+        "command": command,
+        "reason": reason,
+        "log_excerpt": excerpt,
+    });
+    fs::write(evidence_path, serde_json::to_vec_pretty(&evidence)?)?;
+    let mut prompt = read_text(prompt_path).unwrap_or_default();
+    prompt.push_str(&format!(
+        "\n\n## Previous attempt failed validation\n\nFixer applied the previous diff for this issue to the pristine source and ran `{command}` in a sandbox: {}. The failure excerpt is in `prior_validation_failure` of the evidence file. Do not repeat that change; fix the cause shown there.\n",
+        reason.as_deref().unwrap_or("it failed")
+    ));
+    fs::write(prompt_path, prompt)?;
+    Ok(())
+}
+
 pub fn codex_bundle_has_source_diff(bundle_dir: &Path) -> bool {
     load_published_codex_session(bundle_dir)
         .ok()
@@ -333,14 +475,35 @@ pub fn reconcile_running_codex_proposals_for_opportunity(
     config: &FixerConfig,
     opportunity_id: i64,
 ) -> Result<usize> {
+    reconcile_running_codex_proposals_with(store, config, opportunity_id, None)
+}
+
+pub fn reconcile_running_codex_proposals_with(
+    store: &Store,
+    config: &FixerConfig,
+    opportunity_id: i64,
+    runner: Option<&dyn crate::validation::StepRunner>,
+) -> Result<usize> {
     let mut reconciled = 0;
     let now = Utc::now();
     let stale_after = interrupted_codex_stale_after(config);
     for proposal in store.list_running_codex_proposals_for_opportunity(opportunity_id)? {
         if let Ok(status) = load_codex_job_status(&proposal.bundle_path) {
+            // The runner wrote `ready` before validation could run (or finish):
+            // that is not a verdict, so the proposal goes through validation
+            // instead of becoming eligible for reuse and sync as it is.
+            let state = crate::validation::validate_ready_proposal_with(
+                store,
+                config,
+                opportunity_id,
+                Some(proposal.id),
+                &proposal.bundle_path,
+                &status.state,
+                runner,
+            )?;
             store.update_proposal_state(
                 proposal.id,
-                &status.state,
+                &state,
                 status
                     .output_path
                     .as_deref()
@@ -395,6 +558,21 @@ pub fn reconcile_running_codex_proposals_for_opportunity(
             store.update_proposal_state(proposal.id, "failed", Some(&output_path))?;
             reconciled += 1;
         }
+    }
+    // A daemon that stopped between "the runner finished" and "validation
+    // recorded its verdict" left these rows behind: they need validation again.
+    for proposal in store.list_pending_validation_proposals(opportunity_id)? {
+        let state = crate::validation::validate_ready_proposal_with(
+            store,
+            config,
+            opportunity_id,
+            Some(proposal.id),
+            &proposal.bundle_path,
+            "ready",
+            runner,
+        )?;
+        store.update_proposal_state(proposal.id, &state, proposal.output_path.as_deref())?;
+        reconciled += 1;
     }
     Ok(reconciled)
 }
@@ -2115,6 +2293,10 @@ fn git_workspace_args(workspace_root: &Path, args: &[&str]) -> Vec<OsString> {
     let mut safe_args = vec![
         OsString::from("-c"),
         OsString::from(format!("safe.directory={}", workspace_root.display())),
+        // The repository's own config is written by the lease user; a configured
+        // fsmonitor would run its command with the daemon's privileges.
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
     ];
     safe_args.extend(args.iter().map(OsString::from));
     safe_args
@@ -9904,8 +10086,11 @@ RESULT: ok
             args[1],
             OsString::from("safe.directory=/var/lib/fixer/proposals/example/workspace")
         );
-        assert_eq!(args[2], OsString::from("diff"));
-        assert_eq!(args[3], OsString::from("--relative"));
+        // The workspace config is lease-user controlled: no fsmonitor command.
+        assert_eq!(args[2], OsString::from("-c"));
+        assert_eq!(args[3], OsString::from("core.fsmonitor=false"));
+        assert_eq!(args[4], OsString::from("diff"));
+        assert_eq!(args[5], OsString::from("--relative"));
     }
 
     #[test]

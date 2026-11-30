@@ -79,3 +79,15 @@ worker_trust_minimum = 2
 max_submissions_per_hour = 60
 max_work_pulls_per_hour = 60
 max_abuse_events_before_ban = 8
+
+[validation]
+# Apply each proposal's diff to the pristine source and build it in a transient
+# systemd sandbox (no network, no /home, read-only system, private writable
+# copy). A diff that does not apply or build is `validation_failed`.
+enabled = true
+memory_max = "4G"
+cpu_quota = "200%"
+tasks_max = 1024
+wall_seconds = 900
+lock_wait_seconds = 60
+log_excerpt_bytes = 12288

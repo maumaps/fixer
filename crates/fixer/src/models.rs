@@ -237,6 +237,16 @@ pub struct ValidationRecord {
     pub status: String,
     pub output: String,
     pub created_at: String,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub exit_status: Option<i32>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

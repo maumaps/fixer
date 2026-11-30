@@ -865,6 +865,12 @@ fn create_worker_codex_proposal(
                     &lease.user,
                     lease.allow_kernel,
                 )?;
+                let _ = proposal::attach_prior_validation_failure(
+                    store,
+                    opportunity.id,
+                    &job.bundle_dir.join("evidence.json"),
+                    &job.prompt_path,
+                );
                 job.worker_lease_id = Some(lease_id.to_string());
                 job.worker_issue_id = Some(issue.id.clone());
                 job.worker_install_id = Some(install_id.to_string());
@@ -875,11 +881,31 @@ fn create_worker_codex_proposal(
                 let status = run_codex_job_as_user(store, config, &job)?;
                 let stored_state = proposal::stored_proposal_state(&status, &job.bundle_dir);
                 proposal::record_codex_provider_outcome(store, config, &stored_state)?;
-                store.create_proposal(
+                // The row exists before validation runs, so the verdict is keyed to
+                // this proposal, and it is born "needs validation", never `ready`.
+                let initial_state = if config.validation.enabled && stored_state == "ready" {
+                    crate::validation::STATE_VALIDATION_PENDING.to_string()
+                } else {
+                    stored_state.clone()
+                };
+                let created = store.create_proposal(
                     opportunity.id,
                     tool_name,
-                    &stored_state,
+                    &initial_state,
                     &job.bundle_dir,
+                    status.output_path.as_deref(),
+                )?;
+                let final_state = crate::validation::validate_ready_proposal(
+                    store,
+                    config,
+                    opportunity.id,
+                    Some(created.id),
+                    &job.bundle_dir,
+                    &stored_state,
+                )?;
+                store.update_proposal_state(
+                    created.id,
+                    &final_state,
                     status.output_path.as_deref(),
                 )
             }
@@ -1022,7 +1048,7 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
             result: None,
         });
     }
-    if let Some(recovered) = recover_unpublished_worker_result(config, &participation)? {
+    if let Some(recovered) = recover_unpublished_worker_result(store, config, &participation)? {
         let endpoint = format!("v1/work/{}/result", recovered.lease_id);
         match post_json::<_, WorkerResultEnvelope>(config, &endpoint, &recovered.result) {
             Ok(submitted) => {
@@ -1324,6 +1350,29 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                             );
                         }
                     }
+                    // Validation result. Old servers ignore unknown `details` keys;
+                    // a diff that failed validation travels as an ordinary failed
+                    // patch attempt (state `failed`), which every server version knows.
+                    let validation_failed =
+                        local_proposal.state == crate::validation::STATE_VALIDATION_FAILED;
+                    // From the daemon-owned validation_runs row of this proposal,
+                    // redacted; the bundle is owned by the lease user and is not
+                    // consulted.
+                    let fixer_validation =
+                        crate::validation::public_validation_details(store, local_proposal.id);
+                    let fixer_validated = fixer_validation
+                        .as_ref()
+                        .is_some_and(crate::validation::validation_passed);
+                    if let Some(validation) = fixer_validation {
+                        details.insert("validation".to_string(), validation);
+                    }
+                    if fixer_validated {
+                        // The board and the server's ranking already know this key.
+                        details.insert("validation_quality".to_string(), json!("passed"));
+                    }
+                    if validation_failed {
+                        details.insert("patch_failure_kind".to_string(), json!("validation"));
+                    }
                     WorkerResultEnvelope {
                         lease_id: lease.lease_id.clone(),
                         attempt: PatchAttempt {
@@ -1344,6 +1393,8 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                                 "ready".to_string()
                             } else if local_proposal.state == proposal::PROPOSAL_STATE_DIAGNOSIS {
                                 "ready".to_string()
+                            } else if validation_failed {
+                                "failed".to_string()
                             } else {
                                 local_proposal.state.clone()
                             },
@@ -1381,6 +1432,9 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                                     "Patch proposal created locally. Review it and submit it upstream if it looks correct."
                                         .to_string()
                                 }
+                            } else if validation_failed {
+                                "The patch proposal's diff did not survive validation: it was applied to the pristine source and built in a sandbox, and that failed. The failure excerpt is in the attempt details."
+                                    .to_string()
                             } else {
                                 if supports_process_report {
                                     format!(
@@ -1401,6 +1455,8 @@ pub fn worker_once(store: &Store, config: &FixerConfig) -> Result<WorkerRunOutco
                                 "review-rejected".to_string()
                             } else if invalidates_prior_patch.is_some() {
                                 "review-rejected".to_string()
+                            } else if fixer_validated {
+                                "validated".to_string()
                             } else {
                                 local_proposal.state.clone()
                             }),
@@ -1592,6 +1648,7 @@ struct RecoverableWorkerResult {
 }
 
 fn recover_unpublished_worker_result(
+    store: &Store,
     config: &FixerConfig,
     participation: &ParticipationSnapshot,
 ) -> Result<Option<RecoverableWorkerResult>> {
@@ -1627,6 +1684,24 @@ fn recover_unpublished_worker_result(
         };
         if status.state != "ready" && status.state != "failed" {
             continue;
+        }
+        // `status.json` is Codex's own verdict and still says `ready` after a
+        // failed validation. The daemon's row is authoritative: a patch that
+        // failed validation is posted as failed, and one that is still waiting
+        // for validation is not posted at all.
+        let local_row = store.proposal_for_bundle(&bundle_dir).ok().flatten();
+        if local_row
+            .as_ref()
+            .is_some_and(|row| row.state == crate::validation::STATE_VALIDATION_PENDING)
+        {
+            continue;
+        }
+        let validation_failed = local_row
+            .as_ref()
+            .is_some_and(|row| row.state == crate::validation::STATE_VALIDATION_FAILED);
+        let mut status = status;
+        if validation_failed {
+            status.state = "failed".to_string();
         }
         let evidence_raw = match fs::read(bundle_dir.join("evidence.json")) {
             Ok(raw) => raw,
@@ -1670,6 +1745,17 @@ fn recover_unpublished_worker_result(
             );
         }
         append_job_status_details(&mut details, &status);
+        if let Some(row) = &local_row {
+            if let Some(validation) = crate::validation::public_validation_details(store, row.id) {
+                if crate::validation::validation_passed(&validation) {
+                    details.insert("validation_quality".to_string(), json!("passed"));
+                }
+                details.insert("validation".to_string(), validation);
+            }
+        }
+        if validation_failed {
+            details.insert("patch_failure_kind".to_string(), json!("validation"));
+        }
         if let Ok(public_session) = proposal::load_published_codex_session(&bundle_dir) {
             details.insert("published_session".to_string(), public_session);
         }
@@ -1890,6 +1976,7 @@ fn build_submission_proposals(
             };
         let remote_issue_id = store.synced_issue_link(item.local_opportunity_id)?;
         let Some(result) = submission_result_for_local_proposal(
+            store,
             participation,
             &item.opportunity,
             &local_proposal,
@@ -1926,6 +2013,7 @@ fn build_submission_proposals(
             Err(_) => continue,
         };
         let Some(result) = submission_result_for_local_proposal(
+            store,
             participation,
             &opportunity,
             &local_proposal,
@@ -1962,6 +2050,7 @@ fn build_submission_proposals(
             Err(_) => continue,
         };
         let Some(result) = submission_result_for_local_proposal(
+            store,
             participation,
             &opportunity,
             &local_proposal,
@@ -2016,6 +2105,7 @@ fn push_submission_proposal(
 }
 
 fn submission_result_for_local_proposal(
+    store: &Store,
     participation: &ParticipationSnapshot,
     opportunity: &OpportunityRecord,
     local_proposal: &ProposalRecord,
@@ -2065,6 +2155,8 @@ fn submission_result_for_local_proposal(
         details.insert("remote_issue_id".to_string(), json!(remote_issue_id));
     }
     append_public_patch_quality_details(
+        store,
+        local_proposal.id,
         &mut details,
         &status,
         published_session.as_ref(),
@@ -2284,6 +2376,8 @@ fn proposal_publication_payload_hash(candidate: &SubmittedProposal) -> Result<Op
 }
 
 fn append_public_patch_quality_details(
+    store: &Store,
+    proposal_id: i64,
     details: &mut serde_json::Map<String, Value>,
     status: &CodexJobStatus,
     published_session: Option<&Value>,
@@ -2314,6 +2408,18 @@ fn append_public_patch_quality_details(
         "published_diff_present".to_string(),
         json!(published_diff_present),
     );
+    let fixer_validation = crate::validation::public_validation_details(store, proposal_id);
+    let validation_quality = if fixer_validation
+        .as_ref()
+        .is_some_and(crate::validation::validation_passed)
+    {
+        "passed"
+    } else {
+        validation_quality
+    };
+    if let Some(validation) = fixer_validation {
+        details.insert("validation".to_string(), validation);
+    }
     details.insert("validation_quality".to_string(), json!(validation_quality));
     details.insert(
         "review_rounds_completed".to_string(),
@@ -4046,17 +4152,20 @@ mod tests {
         assert!(published_session_publication_blocker(&opportunity, Some(&session)).is_none());
     }
 
-    #[test]
-    fn recovered_worker_result_applies_publication_blocker() {
-        let dir = tempdir().unwrap();
+    /// A finished worker bundle (Codex's status.json says `ready`) that the
+    /// recovery scan can pick up, plus the config and participation it needs.
+    fn recovery_fixture(
+        dir: &Path,
+    ) -> (FixerConfig, ParticipationSnapshot, std::path::PathBuf) {
+        
         let mut config = FixerConfig::default();
-        config.service.state_dir = dir.path().join("state");
+        config.service.state_dir = dir.join("state");
         let proposals_root = config.service.state_dir.join("proposals");
         let bundle_dir = proposals_root.join("1-2026-05-29T00-00-00Z");
         fs::create_dir_all(&bundle_dir).unwrap();
 
-        let source_root = dir.path().join("source");
-        let workspace_root = dir.path().join("workspace");
+        let source_root = dir.join("source");
+        let workspace_root = dir.join("workspace");
         fs::create_dir_all(source_root.join("profiles/apparmor.d")).unwrap();
         fs::create_dir_all(workspace_root.join("profiles/apparmor.d")).unwrap();
         fs::write(source_root.join("profiles/apparmor.d/lsusb"), "").unwrap();
@@ -4149,8 +4258,15 @@ mod tests {
             server_url: config.network.server_url.clone(),
             policy_text: "test policy".to_string(),
         };
+        (config, participation, bundle_dir)
+    }
 
-        let recovered = recover_unpublished_worker_result(&config, &participation)
+    #[test]
+    fn recovered_worker_result_applies_publication_blocker() {
+        let dir = tempdir().unwrap();
+        let (config, participation, _bundle_dir) = recovery_fixture(dir.path());
+        let store = Store::open(&dir.path().join("fixer.sqlite3")).unwrap();
+        let recovered = recover_unpublished_worker_result(&store, &config, &participation)
             .unwrap()
             .expect("worker result should be recoverable");
 
@@ -4175,6 +4291,78 @@ mod tests {
                 .summary
                 .contains("withheld a recovered local patch")
         );
+    }
+
+    #[test]
+    fn a_failed_post_is_recovered_with_the_daemons_verdict_not_codexs_ready() {
+        use crate::models::FindingInput;
+        let dir = tempdir().unwrap();
+        let (config, participation, bundle_dir) = recovery_fixture(dir.path());
+        let store = Store::open(&dir.path().join("fixer.sqlite3")).unwrap();
+        let finding_id = store
+            .record_finding(&FindingInput {
+                kind: "hotspot".to_string(),
+                title: "Example".to_string(),
+                severity: "medium".to_string(),
+                fingerprint: "recover-validation".to_string(),
+                summary: "s".to_string(),
+                details: json!({}),
+                artifact: None,
+                repo_root: None,
+                ecosystem: None,
+            })
+            .unwrap();
+        let opportunity_id = store.get_opportunity_by_finding(finding_id).unwrap().id;
+        let row = store
+            .create_proposal(
+                opportunity_id,
+                "codex",
+                crate::validation::STATE_VALIDATION_FAILED,
+                &bundle_dir,
+                None,
+            )
+            .unwrap();
+        store
+            .record_validation_run(
+                opportunity_id,
+                Some(row.id),
+                "dpkg-buildpackage -us -uc -b",
+                "failed",
+                Some("the patched source does not build"),
+                Some(2),
+                "2026-12-01T00:00:00Z",
+                "2026-12-01T00:01:00Z",
+                "a.c:1: error: bad\n",
+            )
+            .unwrap();
+
+        // status.json says `ready`; the validation verdict says failed.
+        let recovered = recover_unpublished_worker_result(&store, &config, &participation)
+            .unwrap()
+            .expect("recoverable");
+        let attempt = &recovered.result.attempt;
+        assert_eq!(attempt.state, "failed");
+        assert_eq!(attempt.validation_status.as_deref(), Some("review-rejected"));
+        assert_eq!(attempt.details["patch_failure_kind"], "validation");
+        assert_eq!(attempt.details["validation"]["status"], "failed");
+        assert!(attempt.details.get("validation_quality").is_none());
+
+        // Still waiting for validation: nothing may be posted yet.
+        store
+            .update_proposal_state(row.id, crate::validation::STATE_VALIDATION_PENDING, None)
+            .unwrap();
+        assert!(
+            recover_unpublished_worker_result(&store, &config, &participation)
+                .unwrap()
+                .is_none()
+        );
+
+        // Control: a row that is genuinely ready is recovered as ready.
+        store.update_proposal_state(row.id, "ready", None).unwrap();
+        let recovered = recover_unpublished_worker_result(&store, &config, &participation)
+            .unwrap()
+            .expect("recoverable");
+        assert_eq!(recovered.result.attempt.state, "ready");
     }
 
     fn sample_postgresql_opportunity() -> OpportunityRecord {

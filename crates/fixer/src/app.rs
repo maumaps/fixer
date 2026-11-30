@@ -1,4 +1,3 @@
-use crate::adapters::inspect_repo;
 use crate::capabilities::detect_capabilities;
 use crate::collectors::{CollectReport, collect_complaint_context, collect_once};
 use crate::config::FixerConfig;
@@ -10,7 +9,7 @@ use crate::models::{
 use crate::network::{self, ParticipationSnapshot, SyncOutcome, WorkerRunOutcome};
 use crate::proposal;
 use crate::storage::Store;
-use crate::util::{command_exists, hash_text, now_rfc3339};
+use crate::util::{hash_text, now_rfc3339};
 use crate::workspace::ensure_workspace_for_opportunity;
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -19,7 +18,6 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -224,56 +222,56 @@ impl App {
         Ok(())
     }
 
-    /// Runs the ecosystem adapter's validation commands and records each in
-    /// `validation_runs`.
+    /// Validates the newest proposal of an opportunity that carries a source
+    /// diff, through the same code path as automatic validation: the diff is
+    /// applied to the pristine source and built in the systemd sandbox, the run
+    /// is recorded in `validation_runs`, and the proposal's state follows the
+    /// outcome (`validation_failed`, or back to `ready` when it now passes).
     ///
-    /// This is deliberately not wired into the daemon or the worker: its only
-    /// caller is the manual `fixer validate <id>` command (bin/fixer.rs,
-    /// `Commands::Validate`), which is why `validation_runs` stays empty on a
-    /// worker-only install. It also validates a freshly acquired, UNPATCHED
-    /// workspace, not a proposal's patched snapshot, so calling it after a
-    /// proposal would prove nothing about the diff. Running upstream build and
-    /// test commands from the service is an execution-sandbox decision that
-    /// belongs to the owner; until then Codex's own `## Validation` section in
-    /// the proposal is the only validation a proposal carries.
+    /// It used to run the adapter's commands in a freshly acquired, unpatched
+    /// workspace, which proves nothing about a proposal, and with the caller's
+    /// privileges; that path is gone.
     pub fn validate(&self, opportunity_id: i64) -> Result<Vec<(String, String)>> {
-        let opportunity = self.store.get_opportunity(opportunity_id)?;
-        let workspace = ensure_workspace_for_opportunity(&self.config, &opportunity)?;
-        let repo_root = workspace.repo_root;
-        let insight = inspect_repo(&repo_root)
-            .ok_or_else(|| anyhow!("no adapter matched {}", repo_root.display()))?;
-        let mut results = Vec::new();
-        for command in insight.validation {
-            if !command_exists(&command.program) {
-                let status = format!("missing `{}`", command.program);
-                self.store.record_validation(
-                    opportunity_id,
-                    &command.render(),
-                    "skipped",
-                    &status,
-                )?;
-                results.push((command.render(), status));
+        self.store.get_opportunity(opportunity_id)?;
+        let proposals = self.store.list_proposals_for_opportunity(opportunity_id)?;
+        for proposal in proposals {
+            if proposal.engine != "codex"
+                || !matches!(
+                    proposal.state.as_str(),
+                    "ready"
+                        | crate::validation::STATE_VALIDATION_FAILED
+                        | crate::validation::STATE_VALIDATION_PENDING
+                )
+            {
                 continue;
             }
-            let output = Command::new(&command.program)
-                .args(&command.args)
-                .current_dir(&repo_root)
-                .output()?;
-            let status = if output.status.success() {
-                "passed"
-            } else {
-                "failed"
+            let Some(report) = crate::validation::validate_proposal_bundle(
+                &self.store,
+                &self.config,
+                opportunity_id,
+                Some(proposal.id),
+                &proposal.bundle_path,
+            )?
+            else {
+                continue;
             };
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            self.store
-                .record_validation(opportunity_id, &command.render(), status, &combined)?;
-            results.push((command.render(), status.to_string()));
+            let new_state = report.outcome.proposal_state("ready");
+            if new_state != proposal.state
+                && (report.outcome != crate::validation::ValidationOutcome::Skipped
+                    || proposal.state == crate::validation::STATE_VALIDATION_PENDING)
+            {
+                self.store
+                    .update_proposal_state(proposal.id, &new_state, proposal.output_path.as_deref())?;
+            }
+            let status = match &report.reason {
+                Some(reason) => format!("{} ({reason})", report.outcome.status()),
+                None => report.outcome.status().to_string(),
+            };
+            return Ok(vec![(report.command, status)]);
         }
-        Ok(results)
+        Err(anyhow!(
+            "opportunity {opportunity_id} has no codex proposal with a source diff to validate; run `fixer propose-fix {opportunity_id} --engine codex` first"
+        ))
     }
 
     pub fn propose_fix(
@@ -331,6 +329,14 @@ impl App {
                         &lease.user,
                         lease.allow_kernel,
                     )?;
+                    // The retry hears why the previous diff failed validation, on
+                    // this entry point as on the worker and direct-codex paths.
+                    let _ = proposal::attach_prior_validation_failure(
+                        &self.store,
+                        opportunity.id,
+                        &job.bundle_dir.join("evidence.json"),
+                        &job.prompt_path,
+                    );
                     let proposal = self.store.create_proposal(
                         opportunity.id,
                         engine,
@@ -350,6 +356,14 @@ impl App {
                     proposal::record_codex_provider_outcome(
                         &self.store,
                         &self.config,
+                        &stored_state,
+                    )?;
+                    let stored_state = crate::validation::validate_ready_proposal(
+                        &self.store,
+                        &self.config,
+                        opportunity.id,
+                        Some(proposal.id),
+                        &job.bundle_dir,
                         &stored_state,
                     )?;
                     return self.store.update_proposal_state(
