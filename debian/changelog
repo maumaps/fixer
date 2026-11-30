@@ -1,3 +1,24 @@
+fixer (0.259.0-1) unstable; urgency=medium
+
+  * Run Codex unattended with the approval policy passed where Codex reads
+    it, so resumed threads no longer fail every approval request. A proposal
+    now counts as ready only when it contains a diff: a run that finished
+    without one is stored as a diagnosis, and a run stopped by a provider
+    rate limit or outage is deferred with a growing backoff instead of being
+    recorded as a failed attempt.
+  * Stop the server handing the same few issues to workers again and again.
+    Each issue gets at most three attempts with doubling backoff, a final
+    no-patch diagnosis is not repeated until the evidence changes, and issues
+    nobody has tried yet are offered first.
+  * Report a desktop graphics failure only when a desktop-session or graphics
+    stack program crashed, not for every coredump on the machine.
+  * File one finding per multi-line kernel message instead of one per
+    continuation line, and stop reporting idle kernel threads such as jbd2 as
+    stuck processes. Stored continuation lines are pruned on the first
+    collection after the upgrade.
+
+ -- Darafei Praliaskouski <me@komzpa.net>  Tue, 01 Dec 2026 00:30:16 +0400
+
 fixer (0.258.0-1) unstable; urgency=medium
 
   * Start the server with bounded memory. Startup maintenance used to load
