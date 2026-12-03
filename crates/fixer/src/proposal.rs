@@ -338,6 +338,9 @@ pub fn proposal_diff_input(
     let git_add_paths = read_text(&bundle_dir.join("codex-output.txt"))
         .map(|raw| extract_git_add_paths_from_response(&raw))
         .unwrap_or_default();
+    if git_add_paths_declare_none(&git_add_paths) {
+        return Ok(None);
+    }
     let diff = match render_public_session_git_diff(&workspace_root, &git_add_paths)? {
         Some(diff) => Some(diff),
         None => render_public_session_diff(
@@ -957,17 +960,21 @@ fn prior_patch_needs_public_diff_cleanup(attempt: &PatchAttempt) -> bool {
 }
 
 fn response_declares_no_git_add_paths(response: &str) -> bool {
-    let Some(section) = extract_markdown_section(response, "Git Add Paths") else {
-        return false;
-    };
-    let entries = section
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| line.trim_start_matches("- ").trim().trim_matches('`'))
-        .collect::<Vec<_>>();
-    !entries.is_empty() && entries.iter().all(|line| line.eq_ignore_ascii_case("none"))
+    git_add_paths_declare_none(&extract_git_add_paths_from_response(response))
+}
+
+fn git_add_paths_declare_none(paths: &[String]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|line| {
+            let entry = line.trim();
+            entry
+                .strip_prefix("- ")
+                .or_else(|| entry.strip_prefix("* "))
+                .unwrap_or(entry)
+                .trim()
+                .trim_matches('`')
+                .eq_ignore_ascii_case("none")
+        })
 }
 
 pub fn execute_codex_job(config: &FixerConfig, job: &CodexJobSpec) -> Result<CodexJobStatus> {
@@ -2178,6 +2185,9 @@ fn render_public_session_diff(
     workspace_root: Option<&Path>,
     git_add_paths: &[String],
 ) -> Result<Option<String>> {
+    if git_add_paths_declare_none(git_add_paths) {
+        return Ok(None);
+    }
     let (Some(source_workspace_root), Some(workspace_root)) =
         (source_workspace_root, workspace_root)
     else {
@@ -9334,6 +9344,41 @@ mod tests {
         assert!(!diff.contains("diff -urN"));
         assert!(!diff.contains("./source/src/file.c"));
         assert!(!diff.contains("./workspace/src/file.c"));
+    }
+
+    #[test]
+    fn explicit_no_paths_omits_worktree_changes_from_publication_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("proposal");
+        let source = dir.path().join("source");
+        let workspace = bundle.join("workspace");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(source.join("config.guess"), "original").unwrap();
+        std::fs::write(workspace.join("config.guess"), "regenerated").unwrap();
+        std::fs::write(bundle.join("prompt.md"), "investigate").unwrap();
+        std::fs::write(
+            bundle.join("evidence.json"),
+            json!({
+                "workspace": { "repo_root": workspace },
+                "source_workspace": { "repo_root": source },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for (declaration, expect_diff) in [("config.guess", true), ("None", false)] {
+            let response = format!(
+                "## Patch Pass\n## Git Add Paths\nconfig.guess\n\n## Refinement Pass 1\n## Git Add Paths\n{declaration}\n"
+            );
+            std::fs::write(bundle.join("codex-output.txt"), response).unwrap();
+            assert_eq!(codex_bundle_has_source_diff(&bundle), expect_diff);
+            assert_eq!(
+                super::proposal_diff_input(&bundle, std::slice::from_ref(&source))
+                    .unwrap()
+                    .is_some(),
+                expect_diff
+            );
+        }
     }
 
     #[test]
