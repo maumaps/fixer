@@ -10353,6 +10353,9 @@ fn public_patch_harvest_next_actions_for_blockers(blockers: &[String]) -> Vec<St
             "limited_validation" => {
                 "Add independent reproduction or stronger project/runtime validation before upstream submission.".to_string()
             }
+            "git_add_paths_mismatch" => {
+                "Check the retained diff and list the source paths it actually changes.".to_string()
+            }
             "missing_patch_metadata" => {
                 "Backfill proposal metadata: subject, evidence confidence, git add paths, validation notes, and maintainer-facing issue connection.".to_string()
             }
@@ -13462,6 +13465,21 @@ fn public_patch_harvest_blockers(
             || response_metadata.git_add_paths.is_empty())
     {
         blockers.push("missing_patch_metadata".to_string());
+    }
+    if blockers.is_empty() && !response_metadata.git_add_paths.is_empty()
+        && let Some(diff) = public_attempt_diff(attempt)
+    {
+        // Include both sides of renames and deletions as well as the paths in the cover.
+        let paths = public_diff_changed_paths(diff);
+        if !(paths.is_empty() && changed_files.is_empty())
+            && !changed_files.iter().chain(&paths).any(|file| {
+                response_metadata.git_add_paths.iter().any(|declared| {
+                    Path::new(file).starts_with(declared.strip_prefix("./").unwrap_or(declared))
+                })
+            })
+        {
+            blockers.push("git_add_paths_mismatch".to_string());
+        }
     }
     blockers
 }
@@ -22310,6 +22328,22 @@ mod tests {
         assert_eq!(patch.harvest_status, "ready");
         assert!(patch.harvest_blockers.is_empty());
         assert!(patch.harvest_next_actions.is_empty());
+
+        let mut diagnosis = source_patch;
+        diagnosis.details["published_session"]["response"] = json!(
+            "Subject: Investigate polling\n\n## Evidence Confidence\ninferred\n\n## Git Add Paths\nThe retained diff contains unrelated changes.\n"
+        );
+        connection
+            .execute(
+                "UPDATE issue_clusters SET best_patch_json = ?2 WHERE id = ?1",
+                rusqlite::params!["issue-1", serde_json::to_string(&diagnosis).unwrap()],
+            )
+            .unwrap();
+        let patches = test_runtime()
+            .block_on(load_public_patches(&db, 10))
+            .unwrap_or_else(|error| panic!("load public patches failed: {}", error.message));
+        assert_eq!(patches[0].harvest_bucket, "needs-review");
+        assert_eq!(patches[0].harvest_blockers, vec!["git_add_paths_mismatch"]);
     }
 
     #[test]
