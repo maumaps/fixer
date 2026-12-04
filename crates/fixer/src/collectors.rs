@@ -6208,19 +6208,6 @@ fn classify_runaway_loop(
         })
         .unwrap_or_default();
 
-    if lower_lines.contains("/run/dbus")
-        || lower_lines.contains("org.freedesktop")
-        || lower_symbols.contains("qdbus")
-        || lower_symbols.contains("dbus")
-    {
-        return RunawayHypothesis {
-            classification: "dbus-spin".to_string(),
-            confidence: 0.9,
-            explanation:
-                "The trace is dominated by DBus-style socket activity and DBus-related symbols, which looks like a message-loop spin."
-                    .to_string(),
-        };
-    }
     if lower_signals.contains("memory-map-lock-contention")
         || lower_cluster_frames.contains("lock_next_vma")
         || lower_cluster_frames.contains("mmap_lock")
@@ -6262,6 +6249,16 @@ fn classify_runaway_loop(
     // A single dispatch can drain several ready descriptors in quick succession.
     // Require a sustained run before assigning a loop diagnosis.
     if poll_timing.longest_fast_streak >= 32 {
+        if lower_symbols.contains("dbus") || lower_symbols.contains("sd_bus_") {
+            return RunawayHypothesis {
+                classification: "dbus-spin".to_string(),
+                confidence: 0.78,
+                explanation: format!(
+                    "One thread made {} closely spaced sub-millisecond poll calls and D-Bus appears among the sampled hot symbols, suggesting a busy D-Bus event loop.",
+                    poll_timing.longest_fast_streak
+                ),
+            };
+        }
         return RunawayHypothesis {
             classification: "busy-poll".to_string(),
             confidence: 0.78,
@@ -10490,30 +10487,39 @@ Description: user-space parser utility for AppArmor
     }
 
     #[test]
-    fn classifies_dbus_spin_from_trace_and_symbols() {
-        let syscalls = vec![
-            "recvmsg".to_string(),
-            "sendmsg".to_string(),
-            "ppoll".to_string(),
-            "recvmsg".to_string(),
-            "sendmsg".to_string(),
-            "ppoll".to_string(),
-        ];
-        let top_syscalls = summarize_top_syscalls(&syscalls);
-        let sequence = dominant_syscall_sequence(&syscalls);
-        assert_eq!(sequence, vec!["recvmsg", "sendmsg", "ppoll"]);
-        let hypothesis = classify_runaway_loop(
-            &[
-                "12:00:01 recvmsg(8, ..., 0) = 48 <0.000012> /run/user/1000/bus".to_string(),
-                "12:00:01 sendmsg(8, ..., 0) = 32 <0.000010> org.freedesktop.DBus".to_string(),
-            ],
-            &super::PollTiming::default(),
-            &top_syscalls,
-            &["QDBusConnection::send".to_string()],
-            None,
-        );
-        assert_eq!(hypothesis.classification, "dbus-spin");
-        assert!(hypothesis.confidence > 0.8);
+    fn identifies_repeated_syscall_sequence() {
+        let syscalls = ["recvmsg", "sendmsg", "ppoll", "recvmsg", "sendmsg", "ppoll"]
+            .map(str::to_string);
+        assert_eq!(dominant_syscall_sequence(&syscalls), ["recvmsg", "sendmsg", "ppoll"]);
+    }
+
+    #[test]
+    fn a_dbus_reference_does_not_prove_a_spinning_event_loop() {
+        let lines = [
+            "12:00:00.000001 newfstatat(AT_FDCWD, \"/run/dbus\", ...) = 0 <0.000010>",
+            "12:00:00.000100 ppoll([], 0, NULL, NULL, 8) = 0 (Timeout) <1.000000>",
+        ].map(str::to_string);
+        let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
+        let timing = super::poll_timing(&lines);
+        for symbol in ["CppDeallocPtr<Configuration*>", "QDBusConnection::send"] {
+            let result = classify_runaway_loop(&lines, &timing, &top, &[symbol.into()], None);
+            assert_ne!(result.classification, "dbus-spin");
+        }
+    }
+
+    #[test]
+    fn classifies_dbus_spin_from_timed_poll_burst_and_hot_symbol() {
+        let lines: Vec<_> = (0..32)
+            .map(|i| format!("11 12:00:00.{:06} poll([], 0, 0) = 0 (Timeout) <0.000010>", i * 100))
+            .collect();
+        let timing = super::poll_timing(&lines);
+        let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
+        let classify = |symbol: &str| {
+            classify_runaway_loop(&lines, &timing, &top, &[symbol.into()], None).classification
+        };
+        assert_eq!(classify("QDBusConnection::send"), "dbus-spin");
+        assert_eq!(classify("sd_bus_process"), "dbus-spin");
+        assert_eq!(classify("CppDeallocPtr<Configuration*>"), "busy-poll");
     }
 
     #[test]
