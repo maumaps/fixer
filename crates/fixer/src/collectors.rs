@@ -4364,6 +4364,7 @@ fn collect_perf_hotspots(config: &FixerConfig, store: &Store) -> Result<usize> {
                     "hot_path_percent": hot_path.percent,
                     "hot_path_comm": hot_path.comm,
                     "hot_path_symbol": hot_path.symbol,
+                    "hot_path_callchain": richer_evidence_allowed.then_some(&hot_path.callchain),
                     "hot_path_dso": hot_path.dso,
                     "hot_path_dso_path": hot_path.dso_path,
                     "hot_path_package_name": hot_path.package_name,
@@ -4434,6 +4435,8 @@ struct PerfHotPath {
     package_name: Option<String>,
     source_hint: Option<PerfDsoSourceHint>,
     symbol: String,
+    #[serde(skip)]
+    callchain: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4813,6 +4816,9 @@ fn maybe_record_runaway_investigation(
         "maps_excerpt": backtrace_capture.and_then(|capture| capture.maps_excerpt.clone()),
         "raw_artifacts": investigation.raw_artifacts,
     });
+    if include_richer_evidence && !hot_path.callchain.is_empty() {
+        details["hot_path_callchain"] = json!(hot_path.callchain);
+    }
     details["poll_timing"] = json!(timing.poll);
     details["socket_retry_timing"] = json!(timing.socket_retry);
     details["interpreter_process"] = json!(investigation.interpreter_process);
@@ -8189,6 +8195,8 @@ fn profile_popular_binary(
             pid_list.as_str(),
             "--percentage",
             "relative",
+            "--call-graph",
+            "folded,0.5,callee,1",
             "--field-separator",
             PERF_FIELD_SEPARATOR,
             "--sort",
@@ -8247,7 +8255,8 @@ fn parse_perf_hot_paths(
     dso_paths: &HashMap<String, PathBuf>,
 ) -> Vec<PerfHotPath> {
     let mut hot_paths = Vec::new();
-    for line in report.lines() {
+    let mut lines = report.lines().peekable();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -8277,6 +8286,10 @@ fn parse_perf_hot_paths(
         if symbol.is_empty() {
             continue;
         }
+        let callchain = lines
+            .peek()
+            .and_then(|line| folded_perf_callchain(line))
+            .unwrap_or_default();
         hot_paths.push(PerfHotPath {
             percent,
             comm: comm.to_string(),
@@ -8285,12 +8298,34 @@ fn parse_perf_hot_paths(
             package_name,
             source_hint,
             symbol,
+            callchain,
         });
     }
     hot_paths.sort_by(|left, right| right.percent.total_cmp(&left.percent));
     hot_paths.dedup_by(|left, right| left.dso == right.dso && left.symbol == right.symbol);
     hot_paths.truncate(PERF_REPORT_LIMIT);
     hot_paths
+}
+
+// A folded stack has a space after its share; a histogram row has a field
+// separator there (possibly after padding). Frames are ordered leaf first.
+fn folded_perf_callchain(line: &str) -> Option<Vec<String>> {
+    let (share, frames) = line.trim_start().split_once("% ")?;
+    share.parse::<f64>().ok()?;
+    let frames = frames.trim_start();
+    if frames.is_empty() || frames.starts_with(PERF_FIELD_SEPARATOR) {
+        return None;
+    }
+    Some(frames.split(PERF_FIELD_SEPARATOR).take(12).map(|frame| {
+        let frame = frame.trim();
+        if frame == "0" || frame.strip_prefix("0x").is_some_and(|addr| {
+            !addr.is_empty() && addr.bytes().all(|c| c.is_ascii_hexdigit())
+        }) {
+            "[unknown]".to_string()
+        } else {
+            frame.chars().take(256).collect()
+        }
+    }).collect())
 }
 
 #[cfg(test)]
@@ -10061,6 +10096,7 @@ Stack trace of thread 222:\n\
     fn perf_report_parser_extracts_hot_paths_for_profiled_binary() {
         let report = "\
   37.42% \x1fFS API TIMER\x1flibc.so.6  \x1f[.] memcpy   \x1f-    -\n\
+26.00% memcpy\x1fimport rows\x1f0x7fff\x1fmain\n\
   18.10%\x1fchrome\x1fchrome\x1f[.] Blink::run\n\
 ";
         let target = PopularBinaryProfile {
@@ -10085,6 +10121,9 @@ Stack trace of thread 222:\n\
         assert_eq!(hot_paths.len(), 2);
         assert_eq!(hot_paths[0].comm, "FS API TIMER");
         assert_eq!(hot_paths[0].symbol, "memcpy");
+        assert_eq!(hot_paths[0].callchain, ["memcpy", "import rows", "[unknown]", "main"]);
+        assert!(hot_paths[1].callchain.is_empty());
+        assert!(serde_json::to_value(&hot_paths[0]).unwrap().get("callchain").is_none());
         assert_eq!(
             hot_paths[0].dso_path.as_deref(),
             Some(Path::new("/usr/lib/x86_64-linux-gnu/libc.so.6"))
@@ -10734,6 +10773,7 @@ Description: user-space parser utility for AppArmor
             data_path: PathBuf::from("/tmp/perf.data"),
             sampled_pids: vec![123],
             hot_paths: vec![super::PerfHotPath {
+                callchain: Vec::new(),
                 percent: 100.0,
                 comm: "python3".to_string(),
                 dso: "python3.13".to_string(),
@@ -11034,6 +11074,7 @@ Description: user-space parser utility for AppArmor
             data_path: PathBuf::from("/tmp/perf.data"),
             sampled_pids: vec![123],
             hot_paths: vec![super::PerfHotPath {
+                callchain: Vec::new(),
                 percent: 100.0,
                 comm: "perl".to_string(),
                 dso: "perl".to_string(),
