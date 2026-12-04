@@ -6052,9 +6052,13 @@ fn parse_strace_syscall_name(line: &str) -> Option<String> {
         }
         break;
     }
-    let name_end = text.find('(')?;
-    let name = text[..name_end].trim();
-    (!name.is_empty()).then(|| name.to_string())
+    // Count the entry of a split call. Resumptions and signal records can
+    // contain parentheses too, but they do not start with a syscall name.
+    let (name, _) = text.split_once('(')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 fn summarize_top_syscalls(syscalls: &[String]) -> Vec<RunawaySyscallStat> {
@@ -10424,6 +10428,20 @@ Description: user-space parser utility for AppArmor
                 "12:00:01.123456 ppoll([{fd=8, events=POLLIN}], 1, NULL, NULL, 8) = 1 <0.000010>"
             ),
             Some("ppoll".to_string())
+        );
+    }
+
+    #[test]
+    fn counts_syscall_entries_once_across_resumed_lines() {
+        let lines = [
+            "17 12:00:00.000010 newfstatat(AT_FDCWD, ... <unfinished ...>",
+            "[pid 18] 12:00:00.000012 read(3, ..., 8) = 8 <0.000001>",
+            "17 12:00:00.000014 <... newfstatat resumed>, 0x7ffd94a23de0, 0) = -1 ENOENT (No such file or directory) <0.000004>",
+            "17 12:00:00.000020 +++ killed by SIGTERM (Terminated) +++",
+        ].map(str::to_string);
+        assert_eq!(
+            super::parse_strace_syscall_names(&lines),
+            ["newfstatat", "read"]
         );
     }
 
