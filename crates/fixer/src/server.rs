@@ -1430,12 +1430,31 @@ async fn load_upstream_review_patch_issue_id(
     }
 }
 
+// Keep existing aliases editable, but direct new writes to the existing ID.
+const REVIEW_URL_OWNER_SQL: &str = "
+    SELECT id FROM upstream_reviews
+    WHERE pr_url = $1 AND NOT EXISTS (
+        SELECT 1 FROM upstream_reviews WHERE id = $2 AND pr_url = $1
+    )
+    ORDER BY created_at, id LIMIT 1";
+
 async fn record_upstream_review_postgres(
     client: &PgClient,
     record: &UpstreamReviewRecord,
     state: &str,
     tags_json: &str,
 ) -> Result<()> {
+    // Serialize concurrent writes to the same URL, even when their IDs differ.
+    client
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", &[&record.pr_url])
+        .await?;
+    if let Some(row) = client
+        .query_opt(REVIEW_URL_OWNER_SQL, &[&record.pr_url, &record.id])
+        .await?
+    {
+        let existing: String = row.get(0);
+        return Err(anyhow!("review URL is already recorded under ID {existing}"));
+    }
     let merged_at = record
         .merged_at
         .as_deref()
@@ -1532,6 +1551,12 @@ fn record_upstream_review_sqlite(
     state: &str,
     tags_json: &str,
 ) -> Result<()> {
+    let existing: Option<String> = transaction
+        .query_row(REVIEW_URL_OWNER_SQL, params![record.pr_url, record.id], |row| row.get(0))
+        .optional()?;
+    if let Some(existing) = existing {
+        return Err(anyhow!("review URL is already recorded under ID {existing}"));
+    }
     let created_at = now_rfc3339();
     transaction.execute(
         "
@@ -9092,19 +9117,21 @@ async fn load_fixer_upstream_wins(
     db: &ServerDb,
     limit: i64,
 ) -> Result<Vec<UpstreamReview>, ApiError> {
+    const QUERY: &str = "
+        SELECT id, project, title, summary, pr_url, merged_at, tags_json FROM (
+            SELECT id, project, title, summary, pr_url, merged_at, tags_json, created_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY pr_url ORDER BY merged_at DESC, created_at DESC, id
+                   ) AS position
+            FROM upstream_reviews
+            WHERE state = 'merged' AND merged_at IS NOT NULL AND fixer_credit
+        ) AS wins
+        WHERE position = 1
+        ORDER BY merged_at DESC, created_at DESC, id LIMIT $1";
     match db {
         ServerDb::Postgres(client) => {
             let rows = client
-                .query(
-                    "
-            SELECT id, project, title, summary, pr_url, merged_at, tags_json
-            FROM upstream_reviews
-            WHERE state = 'merged' AND merged_at IS NOT NULL AND fixer_credit = TRUE
-            ORDER BY COALESCE(merged_at, created_at) DESC, created_at DESC
-            LIMIT $1
-            ",
-                    &[&limit],
-                )
+                .query(QUERY, &[&limit])
                 .await
                 .map_err(ApiError::internal)?;
             rows.into_iter()
@@ -9114,15 +9141,7 @@ async fn load_fixer_upstream_wins(
         ServerDb::Sqlite(path) => {
             let connection = sqlite_connection(path).map_err(ApiError::internal)?;
             let mut stmt = connection
-                .prepare(
-                    "
-            SELECT id, project, title, summary, pr_url, merged_at, tags_json
-            FROM upstream_reviews
-            WHERE state = 'merged' AND merged_at IS NOT NULL AND fixer_credit = 1
-            ORDER BY COALESCE(merged_at, created_at) DESC, created_at DESC
-            LIMIT ?1
-            ",
-                )
+                .prepare(QUERY)
                 .map_err(ApiError::internal)?;
             let rows = stmt
                 .query_map([limit], upstream_review_from_sqlite_row)
@@ -19110,6 +19129,12 @@ mod tests {
         assert_eq!(first.review_id, "supervisor-pr-1717");
         assert_eq!(first.related_issue_count, 2);
 
+        let mut alias = sample_upstream_review_record();
+        alias.id = "another-review-id".to_string();
+        let error = test_runtime().block_on(record_upstream_review_storage(&db, &alias)).unwrap_err();
+        assert!(error.to_string().contains(&record.id));
+
+
         let mut updated = record.clone();
         updated.title = "Skip idle reaping without tracked child pids".to_string();
         updated.patch_issue_id = None;
@@ -20118,12 +20143,25 @@ mod tests {
                 .unwrap();
         }
 
-        let wins = match test_runtime().block_on(load_fixer_upstream_wins(&db, 10)) {
+        for (id, url, merged) in [
+            ("older-alias", "https://example.test/review", "2026-05-01T14:42:20Z"),
+            ("distinct-review", "https://example.test/other", "2026-03-01T00:00:00Z"),
+        ] {
+            connection.execute(
+                "INSERT INTO upstream_reviews
+                 (id, project, title, summary, pr_url, state, merged_at, fixer_credit, tags_json, created_at)
+                 SELECT ?1, project, title, summary, ?2, state, ?3, fixer_credit, tags_json,
+                        '2026-04-01T00:00:00Z' FROM upstream_reviews WHERE id = 'accepted-review'",
+                rusqlite::params![id, url, merged],
+            ).unwrap();
+        }
+        let wins = match test_runtime().block_on(load_fixer_upstream_wins(&db, 2)) {
             Ok(value) => value,
             Err(error) => panic!("upstream wins load failed: {}", error.message),
         };
 
-        assert_eq!(wins.len(), 1);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[1].id, "distinct-review");
         assert_eq!(wins[0].id, "accepted-review");
         assert_eq!(wins[0].project, "htop");
     }
