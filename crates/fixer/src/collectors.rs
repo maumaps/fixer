@@ -8173,6 +8173,12 @@ fn profile_popular_binary(
             "--stdio",
             "-i",
             data_path.to_string_lossy().as_ref(),
+            // perf record also captures inherited events. Rank only the
+            // selected processes, including samples from their worker threads.
+            "--pid",
+            pid_list.as_str(),
+            "--percentage",
+            "relative",
             "--sort",
             "comm,dso,symbol",
             "--percent-limit",
