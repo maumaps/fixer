@@ -28,6 +28,7 @@ use std::time::Duration as StdDuration;
 const PERF_PROFILE_TARGET_LIMIT: usize = 5;
 const PERF_TOP_HOTSPOTS_PER_TARGET: usize = 3;
 const PERF_REPORT_LIMIT: usize = 12;
+const PERF_FIELD_SEPARATOR: &str = "\x1f";
 const COREDUMP_FETCH_MIN: usize = 50;
 const COREDUMP_FETCH_MAX: usize = 200;
 const COREDUMP_FETCH_MULTIPLIER: usize = 8;
@@ -5819,6 +5820,15 @@ fn parse_proc_maps_for_symbolization(raw: &str) -> Vec<ProcMapEntry> {
         .collect()
 }
 
+fn proc_map_path(line: &str) -> Option<&Path> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start().split_once(char::is_whitespace)?.1;
+    }
+    let path = Path::new(rest.trim_start());
+    path.is_absolute().then_some(path)
+}
+
 fn parse_proc_map_entry_for_symbolization(line: &str) -> Option<ProcMapEntry> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
     if fields.len() < 6 {
@@ -5831,7 +5841,7 @@ fn parse_proc_map_entry_for_symbolization(line: &str) -> Option<ProcMapEntry> {
         return None;
     }
     let file_offset = parse_hex_u64(fields[2])?;
-    let path = PathBuf::from(fields[5]);
+    let path = proc_map_path(line)?.to_owned();
     path.exists().then_some(ProcMapEntry {
         start,
         end,
@@ -8179,6 +8189,8 @@ fn profile_popular_binary(
             pid_list.as_str(),
             "--percentage",
             "relative",
+            "--field-separator",
+            PERF_FIELD_SEPARATOR,
             "--sort",
             "comm,dso,symbol",
             "--percent-limit",
@@ -8211,13 +8223,10 @@ fn observed_dso_paths(sampled_pids: &[i32], target_path: &Path) -> HashMap<Strin
             continue;
         };
         for line in raw.lines() {
-            let Some(candidate) = line.split_whitespace().last() else {
+            let Some(path) = proc_map_path(line) else {
                 continue;
             };
-            if !candidate.starts_with('/') {
-                continue;
-            }
-            remember_dso_path(&mut paths, Path::new(candidate));
+            remember_dso_path(&mut paths, path);
         }
     }
     paths
@@ -8243,37 +8252,35 @@ fn parse_perf_hot_paths(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let parts = trimmed.split_whitespace().collect::<Vec<_>>();
-        if parts.len() < 4 || !parts[0].ends_with('%') {
-            continue;
-        }
-        let Ok(percent) = parts[0].trim_end_matches('%').parse::<f64>() else {
+        let mut fields = trimmed.split(PERF_FIELD_SEPARATOR).map(str::trim);
+        let (Some(overhead), Some(comm), Some(dso), Some(symbol)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let comm = parts[1].to_string();
-        let dso = parts[2].to_string();
-        let symbol_index = if parts
-            .get(3)
-            .is_some_and(|value| value.starts_with('[') && value.ends_with(']'))
-        {
-            4
-        } else {
-            3
+        let Some(percent) = overhead.strip_suffix('%').and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
         };
-        if symbol_index >= parts.len() {
+        if comm.is_empty() || dso.is_empty() {
             continue;
         }
-        let raw_symbol = parts[symbol_index..].join(" ");
-        let (dso_path, package_name) = resolve_perf_dso_owner(dso.as_str(), dso_paths, target);
+        let raw_symbol = symbol.split_once(' ').map_or(symbol, |(tag, name)| {
+            if tag.len() == 3 && tag.starts_with('[') && tag.ends_with(']') {
+                name
+            } else {
+                symbol
+            }
+        });
+        let (dso_path, package_name) = resolve_perf_dso_owner(dso, dso_paths, target);
         let source_hint = perf_dso_local_source_hint(dso_path.as_deref(), package_name.as_deref());
-        let symbol = normalize_perf_symbol_with_dso(&raw_symbol, dso_path.as_deref());
+        let symbol = normalize_perf_symbol_with_dso(raw_symbol, dso_path.as_deref());
         if symbol.is_empty() {
             continue;
         }
         hot_paths.push(PerfHotPath {
             percent,
-            comm,
-            dso,
+            comm: comm.to_string(),
+            dso: dso.to_string(),
             dso_path,
             package_name,
             source_hint,
@@ -10050,8 +10057,8 @@ Stack trace of thread 222:\n\
     #[test]
     fn perf_report_parser_extracts_hot_paths_for_profiled_binary() {
         let report = "\
-  37.42%  chrome  libc.so.6  [.] memcpy\n\
-  18.10%  chrome  chrome     [.] Blink::run\n\
+  37.42% \x1fFS API TIMER\x1flibc.so.6  \x1f[.] memcpy   \x1f-    -\n\
+  18.10%\x1fchrome\x1fchrome\x1f[.] Blink::run\n\
 ";
         let target = PopularBinaryProfile {
             name: "chrome".to_string(),
@@ -10073,7 +10080,7 @@ Stack trace of thread 222:\n\
 
         let hot_paths = parse_perf_hot_paths(report, &target, &dso_paths);
         assert_eq!(hot_paths.len(), 2);
-        assert_eq!(hot_paths[0].comm, "chrome");
+        assert_eq!(hot_paths[0].comm, "FS API TIMER");
         assert_eq!(hot_paths[0].symbol, "memcpy");
         assert_eq!(
             hot_paths[0].dso_path.as_deref(),
@@ -10096,7 +10103,7 @@ Stack trace of thread 222:\n\
             .join("python3.13")
             .join("site-packages")
             .join("numpy.libs")
-            .join("libopenblas_test.so");
+            .join("libopenblas test.so");
         fs::create_dir_all(dso_path.parent().unwrap()).unwrap();
         fs::write(
             repo.join("pyproject.toml"),
@@ -10109,7 +10116,7 @@ Stack trace of thread 222:\n\
             .arg(&repo)
             .output()
             .unwrap();
-        let report = "  12.99%  home-audio-mesh  libopenblas_test.so  [.] blas_thread_server\n";
+        let report = "  12.99%\x1fhome-audio-mesh\x1flibopenblas test.so\x1f[.] blas_thread_server\n";
         let target = PopularBinaryProfile {
             name: "python3.13".to_string(),
             path: PathBuf::from("/usr/bin/python3.13"),
@@ -10119,7 +10126,7 @@ Stack trace of thread 222:\n\
             max_cpu_percent: 12.99,
         };
         let mut dso_paths = HashMap::new();
-        dso_paths.insert("libopenblas_test.so".to_string(), dso_path.clone());
+        dso_paths.insert("libopenblas test.so".to_string(), dso_path.clone());
 
         let hot_paths = parse_perf_hot_paths(report, &target, &dso_paths);
 
@@ -10150,7 +10157,7 @@ Stack trace of thread 222:\n\
 
     #[test]
     fn perf_report_parser_keeps_target_package_for_target_binary_dso() {
-        let report = "  18.10%  python3.13  python3.13  [.] _PyEval_EvalFrameDefault\n";
+        let report = "  18.10%\x1fpython3.13\x1fpython3.13\x1f[.] _PyEval_EvalFrameDefault\n";
         let target = PopularBinaryProfile {
             name: "python3.13".to_string(),
             path: PathBuf::from("/usr/bin/python3.13"),
@@ -10183,7 +10190,7 @@ Stack trace of thread 222:\n\
         let Some(symbol_offset) = first_addr2line_resolvable_symbol_offset(&object_path) else {
             return;
         };
-        let report = format!("  12.50%  fixer  fixer-tests  [.] 0x{symbol_offset:016x}\n");
+        let report = format!("  12.50%\x1ffixer\x1ffixer-tests\x1f[.] 0x{symbol_offset:016x}\n");
         let target = PopularBinaryProfile {
             name: "fixer".to_string(),
             path: object_path.clone(),
@@ -10251,7 +10258,7 @@ Stack trace of thread 222:\n\
         if !strip.status.success() {
             return;
         }
-        let report = format!("  12.50%  go-hotspot  go-hotspot  [.] 0x{symbol_offset:016x}\n");
+        let report = format!("  12.50%\x1fgo-hotspot\x1fgo-hotspot\x1f[.] 0x{symbol_offset:016x}\n");
         let target = PopularBinaryProfile {
             name: "go-hotspot".to_string(),
             path: binary_path.clone(),
@@ -10958,7 +10965,9 @@ Description: user-space parser utility for AppArmor
 
     #[test]
     fn proc_maps_symbolization_translates_pie_address_to_file_offset() {
-        let binary_path = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let binary_path = dir.path().join("render  worker");
+        fs::write(&binary_path, []).unwrap();
         let maps = format!(
             "55c5c3942000-55c5c4e21000 r-xp 0034f000 fe:00 70254595                   {}\n",
             binary_path.display()
