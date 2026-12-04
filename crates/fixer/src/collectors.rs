@@ -4703,10 +4703,10 @@ fn maybe_record_runaway_investigation(
     let syscall_names = parse_strace_syscall_names(&strace_lines);
     let top_syscalls = summarize_top_syscalls(&syscall_names);
     let dominant_sequence = dominant_syscall_sequence(&syscall_names);
-    let poll_timing = poll_timing(&strace_lines);
+    let timing = syscall_timing(&strace_lines);
     let hypothesis = classify_runaway_loop(
         &strace_lines,
-        &poll_timing,
+        &timing,
         &top_syscalls,
         &top_hot_symbols,
         backtrace_capture.as_ref(),
@@ -4812,7 +4812,8 @@ fn maybe_record_runaway_investigation(
         "maps_excerpt": backtrace_capture.and_then(|capture| capture.maps_excerpt.clone()),
         "raw_artifacts": investigation.raw_artifacts,
     });
-    details["poll_timing"] = json!(poll_timing);
+    details["poll_timing"] = json!(timing.poll);
+    details["socket_retry_timing"] = json!(timing.socket_retry);
     details["interpreter_process"] = json!(investigation.interpreter_process);
     details["native_executable_provenance"] = json!(investigation.native_executable_provenance);
     if let Some(version) = investigation.package_metadata.as_ref().and_then(|m| m.installed_version.as_ref()) {
@@ -5188,10 +5189,10 @@ fn maybe_capture_desktop_graphics_stall_profile(
     let syscall_names = parse_strace_syscall_names(&strace_lines);
     let top_syscalls = summarize_top_syscalls(&syscall_names);
     let dominant_sequence = dominant_syscall_sequence(&syscall_names);
-    let poll_timing = poll_timing(&strace_lines);
+    let timing = syscall_timing(&strace_lines);
     let hypothesis = classify_runaway_loop(
         &strace_lines,
-        &poll_timing,
+        &timing,
         &top_syscalls,
         &top_hot_symbols,
         backtrace_capture.as_ref(),
@@ -5261,7 +5262,8 @@ fn maybe_capture_desktop_graphics_stall_profile(
         "top_syscalls": summary.top_syscalls,
         "dominant_sequence": summary.dominant_sequence,
         "strace_line_count": summary.strace_line_count,
-        "poll_timing": poll_timing,
+        "poll_timing": timing.poll,
+        "socket_retry_timing": timing.socket_retry,
         "command_line": summary.command_line,
         "executable": summary.executable,
         "backtrace_capture": summary.backtrace_capture,
@@ -6101,61 +6103,78 @@ fn dominant_syscall_sequence(syscalls: &[String]) -> Vec<String> {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct PollTiming {
+struct CallTiming {
     completed_calls: usize,
     longest_wait_us: u64,
     longest_fast_streak: usize,
 }
 
-// strace -ttT records a wall-clock timestamp and the elapsed time of completed
-// calls. Count each thread separately: several sleeping threads can enter poll
-// at the same time. An unfinished call contributes only when it resumes.
-fn poll_timing(lines: &[String]) -> PollTiming {
-    static POLL_LINE: OnceLock<Regex> = OnceLock::new();
-    let poll_line = POLL_LINE.get_or_init(|| {
+#[derive(Debug, Default)]
+struct SyscallTiming {
+    poll: CallTiming,
+    socket_retry: CallTiming,
+}
+
+// strace -ttT records call entry times and elapsed times. Match a resumed
+// call to its entry on the same thread before using it in a burst.
+fn syscall_timing(lines: &[String]) -> SyscallTiming {
+    static CALL_LINE: OnceLock<Regex> = OnceLock::new();
+    let call_line = CALL_LINE.get_or_init(|| {
         Regex::new(concat!(
             r"^(?:(?:\[pid\s+(\d+)\]|(\d+))\s+)?",
             r"(\d{2}:\d{2}:\d{2}\.\d+)\s+(<\.\.\. )?",
-            r"(?:poll|ppoll|epoll_wait|epoll_pwait|epoll_pwait2|select|pselect6)",
-            r"(?:\(| resumed>).*?(?:<unfinished \.\.\.>| = .* <(\d+\.\d+)>)$",
+            r"(poll|ppoll|epoll_wait|epoll_pwait|epoll_pwait2|select|pselect6|",
+            r"recvmsg|sendmsg|recvfrom|sendto|connect|socket|getsockopt)",
+            r"(?:\(| resumed>).*(?:<unfinished \.\.\.>|\)\s+= (\S+).* <(\d+\.\d+)>)$",
         ))
-        .expect("valid timed poll regex")
+        .expect("valid timed syscall regex")
     });
-    let mut timing = PollTiming::default();
-    let mut previous = HashMap::new();
+    let mut summary = SyscallTiming::default();
+    let mut previous_poll = HashMap::new();
+    let mut previous_socket = HashMap::new();
     let mut pending = HashMap::new();
     for line in lines {
-        let Some(m) = poll_line.captures(line) else {
+        let Some(m) = call_line.captures(line) else {
             continue;
         };
         let Ok(time) = chrono::NaiveTime::parse_from_str(&m[3], "%H:%M:%S%.f") else {
             continue;
         };
         let thread = m.get(1).or_else(|| m.get(2)).map(|v| v.as_str());
-        let Some(elapsed) = m.get(5) else {
-            pending.insert(thread, time);
+        let call = m.get(5).unwrap().as_str();
+        let Some(elapsed) = m.get(7) else {
+            pending.insert(thread, (call, time));
             continue;
         };
+        let is_socket = matches!(call, "recvmsg" | "sendmsg" | "recvfrom" | "sendto" |
+            "connect" | "socket" | "getsockopt");
+        let (timing, previous) = if is_socket {
+            (&mut summary.socket_retry, &mut previous_socket)
+        } else {
+            (&mut summary.poll, &mut previous_poll)
+        };
+        let entry = pending.remove(&thread);
+        // Successful network traffic breaks the run of failed attempts.
+        if is_socket && &m[6] != "-1" {
+            previous.remove(&thread);
+            continue;
+        }
         let Ok(seconds) = elapsed.as_str().parse::<f64>() else {
             continue;
         };
         let wait_us = (seconds * 1_000_000.0).round() as u64;
         timing.completed_calls += 1;
         timing.longest_wait_us = timing.longest_wait_us.max(wait_us);
-
-        let entry = pending.remove(&thread);
         let time = if m.get(4).is_some() {
-            let Some(entry) = entry else {
+            let Some((_, start)) = entry.filter(|(name, _)| *name == call) else {
                 previous.remove(&thread);
                 continue;
             };
-            entry
+            start
         } else {
             time
         };
 
-        // Look for a burst of sub-millisecond calls issued within a millisecond
-        // of one another. A quick call once per timer tick is ordinary polling.
         let streak = if wait_us >= 1000 {
             0
         } else {
@@ -6171,12 +6190,12 @@ fn poll_timing(lines: &[String]) -> PollTiming {
         previous.insert(thread, (time, streak));
         timing.longest_fast_streak = timing.longest_fast_streak.max(streak);
     }
-    timing
+    summary
 }
 
 fn classify_runaway_loop(
     strace_lines: &[String],
-    poll_timing: &PollTiming,
+    timing: &SyscallTiming,
     top_syscalls: &[RunawaySyscallStat],
     top_hot_symbols: &[String],
     backtrace_capture: Option<&GdbBacktraceCapture>,
@@ -6248,14 +6267,14 @@ fn classify_runaway_loop(
     }
     // A single dispatch can drain several ready descriptors in quick succession.
     // Require a sustained run before assigning a loop diagnosis.
-    if poll_timing.longest_fast_streak >= 32 {
+    if timing.poll.longest_fast_streak >= 32 {
         if lower_symbols.contains("dbus") || lower_symbols.contains("sd_bus_") {
             return RunawayHypothesis {
                 classification: "dbus-spin".to_string(),
                 confidence: 0.78,
                 explanation: format!(
                     "One thread made {} closely spaced sub-millisecond poll calls and D-Bus appears among the sampled hot symbols, suggesting a busy D-Bus event loop.",
-                    poll_timing.longest_fast_streak
+                    timing.poll.longest_fast_streak
                 ),
             };
         }
@@ -6264,22 +6283,18 @@ fn classify_runaway_loop(
             confidence: 0.78,
             explanation: format!(
                 "One thread made {} closely spaced sub-millisecond poll calls, suggesting a busy event loop.",
-                poll_timing.longest_fast_streak
+                timing.poll.longest_fast_streak
             ),
         };
     }
-    if top_names.iter().any(|name| {
-        matches!(
-            *name,
-            "recvmsg" | "sendmsg" | "recvfrom" | "sendto" | "connect" | "socket" | "getsockopt"
-        )
-    }) {
+    if timing.socket_retry.longest_fast_streak >= 32 {
         return RunawayHypothesis {
             classification: "socket-churn".to_string(),
             confidence: 0.72,
-            explanation:
-                "The trace is dominated by socket syscalls, which suggests the process is rapidly retrying or churning through network or IPC work."
-                    .to_string(),
+            explanation: format!(
+                "One thread made {} closely spaced, sub-millisecond socket calls that returned errors, suggesting a retry loop.",
+                timing.socket_retry.longest_fast_streak
+            ),
         };
     }
     if top_names.iter().any(|name| {
@@ -10452,10 +10467,10 @@ Description: user-space parser utility for AppArmor
             "100 20:34:07.726312 ppoll([], 0, {tv_sec=4, tv_nsec=998526000}, NULL, 8",
         ].map(str::to_string);
         let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
-        let timing = super::poll_timing(&lines);
-        assert_eq!(timing.completed_calls, 1);
-        assert_eq!(timing.longest_wait_us, 192693);
-        assert_eq!(timing.longest_fast_streak, 0);
+        let timing = super::syscall_timing(&lines);
+        assert_eq!(timing.poll.completed_calls, 1);
+        assert_eq!(timing.poll.longest_wait_us, 192693);
+        assert_eq!(timing.poll.longest_fast_streak, 0);
         let hypothesis = classify_runaway_loop(&lines, &timing, &top, &[], None);
         assert_eq!(hypothesis.classification, "unknown-userspace-loop");
     }
@@ -10472,9 +10487,9 @@ Description: user-space parser utility for AppArmor
         ].map(str::to_string);
         let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
         let classify = |lines: &[String]| {
-            classify_runaway_loop(lines, &super::poll_timing(lines), &top, &[], None).classification
+            classify_runaway_loop(lines, &super::syscall_timing(lines), &top, &[], None).classification
         };
-        assert_eq!(super::poll_timing(&lines).longest_fast_streak, 3);
+        assert_eq!(super::syscall_timing(&lines).poll.longest_fast_streak, 3);
         assert_eq!(classify(&lines), "unknown-userspace-loop");
 
         let mut spinning: Vec<_> = (0..31)
@@ -10484,6 +10499,41 @@ Description: user-space parser utility for AppArmor
         spinning.push("12 12:00:01.003300 poll([], 0, 0) = 0 (Timeout) <0.000009>".into());
         spinning.push("11 12:00:01.004050 <... poll resumed>) = 0 (Timeout) <0.000950>".into());
         assert_eq!(classify(&spinning), "busy-poll");
+    }
+
+    #[test]
+    fn ranks_in_git_fetch_report_are_not_socket_retry_evidence() {
+        let top = [("mmap", 776), ("read", 593), ("munmap", 503), ("rt_sigaction", 464),
+                   ("open", 211), ("recvfrom", 157)]
+            .map(|(name, count)| RunawaySyscallStat { name: name.into(), count });
+        let lines: Vec<_> = (0..40)
+            .map(|i| format!("7 12:00:00.{:06} recvfrom(3, ..., 16, 0, NULL, NULL) = 16 <0.000010>", i * 100))
+            .collect();
+        let outcome = classify_runaway_loop(&lines, &super::syscall_timing(&lines), &top, &[], None);
+        assert_ne!(outcome.classification, "socket-churn");
+    }
+
+    #[test]
+    fn socket_retry_evidence_requires_a_burst_of_errors_on_one_thread() {
+        let error = |tid, us| format!(
+            "{tid} 12:00:00.{us:06} recvfrom(3, ..., 1, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable) <0.000010>"
+        );
+        let mut lines: Vec<_> = (0..31).map(|i| error(7, i * 100)).collect();
+        lines.push(error(8, 3100));
+        lines.push("7 12:00:00.003200 recvfrom(3, ... <unfinished ...>".into());
+        lines.push("7 12:00:00.003250 <... recvfrom resumed>, NULL) = -1 EAGAIN (Resource temporarily unavailable) <0.000050>".into());
+        let classify = |lines: &[String]| {
+            let timing = super::syscall_timing(lines);
+            let result = classify_runaway_loop(lines, &timing, &[], &[], None);
+            (timing.socket_retry.longest_fast_streak, result.classification)
+        };
+        assert_eq!(classify(&lines[..32]).0, 31);
+        assert_eq!(classify(&lines), (32, "socket-churn".into()));
+
+        lines[16] = r#"7 12:00:00.001600 recvfrom(3, ") = -1 EAGAIN", 16, 0, NULL, NULL) = 12 <0.000010>"#.into();
+        assert_eq!(classify(&lines).0, 16);
+        let slow: Vec<_> = (0..40).map(|i| error(7, i * 2000)).collect();
+        assert_eq!(classify(&slow).0, 1);
     }
 
     #[test]
@@ -10500,7 +10550,7 @@ Description: user-space parser utility for AppArmor
             "12:00:00.000100 ppoll([], 0, NULL, NULL, 8) = 0 (Timeout) <1.000000>",
         ].map(str::to_string);
         let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
-        let timing = super::poll_timing(&lines);
+        let timing = super::syscall_timing(&lines);
         for symbol in ["CppDeallocPtr<Configuration*>", "QDBusConnection::send"] {
             let result = classify_runaway_loop(&lines, &timing, &top, &[symbol.into()], None);
             assert_ne!(result.classification, "dbus-spin");
@@ -10512,7 +10562,7 @@ Description: user-space parser utility for AppArmor
         let lines: Vec<_> = (0..32)
             .map(|i| format!("11 12:00:00.{:06} poll([], 0, 0) = 0 (Timeout) <0.000010>", i * 100))
             .collect();
-        let timing = super::poll_timing(&lines);
+        let timing = super::syscall_timing(&lines);
         let top = summarize_top_syscalls(&super::parse_strace_syscall_names(&lines));
         let classify = |symbol: &str| {
             classify_runaway_loop(&lines, &timing, &top, &[symbol.into()], None).classification
@@ -10536,7 +10586,7 @@ Description: user-space parser utility for AppArmor
                 "12:00:01 openat(AT_FDCWD, \"/tmp/missing\", O_RDONLY) = -1 ENOENT (No such file or directory) <0.000009>".to_string(),
                 "12:00:01 statx(AT_FDCWD, \"/tmp/missing\", 0, STATX_ALL, 0x7fff) = -1 ENOENT (No such file or directory) <0.000008>".to_string(),
             ],
-            &super::PollTiming::default(),
+            &super::SyscallTiming::default(),
             &top_syscalls,
             &[],
             None,
