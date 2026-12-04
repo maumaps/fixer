@@ -6097,7 +6097,7 @@ fn render_process_investigation_report(
     if is_stuck_process {
         if let Some(runtime_seconds) = details.get("runtime_seconds").and_then(Value::as_u64) {
             body.push_str(&format!(
-                "- Runtime before capture: `{runtime_seconds}` seconds\n"
+                "- Age of sampled process at capture: `{runtime_seconds}` seconds\n"
             ));
         }
         if let Some(fd_targets) = details.get("fd_targets").and_then(Value::as_array) {
@@ -8550,6 +8550,7 @@ mod tests {
             None,
         );
         assert!(rendered.contains("Stuck Process Investigation Report"));
+        assert!(rendered.contains("Age of sampled process at capture: `981` seconds"));
         assert!(rendered.contains("fuse-wait"));
         assert!(rendered.contains("fuse_wait_answer"));
         assert!(rendered.contains("/mnt/problematic-tree"));
