@@ -4675,7 +4675,7 @@ fn maybe_record_runaway_investigation(
         }
     }
 
-    let Some(sampled_pid) = sampled_pid_for_hot_path(profile, hot_path) else {
+    let Some(sampled_pid) = sampled_pid_for_hot_path(profile, hot_path, &target.path) else {
         return Ok(None);
     };
     let capture_timestamp = now_rfc3339();
@@ -5020,13 +5020,56 @@ fn abbreviated_hash(fingerprint: &str) -> &str {
     fingerprint.get(..12).unwrap_or(fingerprint)
 }
 
-fn sampled_pid_for_hot_path(profile: &PerfProfileCapture, hot_path: &PerfHotPath) -> Option<i32> {
-    profile
-        .sampled_pids
-        .iter()
-        .copied()
-        .find(|pid| process_comm(*pid).as_deref() == Some(hot_path.comm.as_str()))
-        .or_else(|| profile.sampled_pids.first().copied())
+fn sampled_pid_for_hot_path(
+    profile: &PerfProfileCapture,
+    hot_path: &PerfHotPath,
+    target_path: &Path,
+) -> Option<i32> {
+    // The report groups by comm, not PID. A comm can belong to a worker
+    // thread or an inherited child rather than any of the process leaders.
+    if hot_path.comm.contains(',') || hot_path.dso.contains(',') {
+        return None; // perf interprets a comma as multiple filter values.
+    }
+    let output = Command::new("perf")
+        .env("LC_ALL", "C")
+        .args(["script", "-G", "-i"])
+        .arg(&profile.data_path)
+        .args(["-F", "pid,period,ip,sym", "--comms", &hot_path.comm, "--dsos", &hot_path.dso])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let pid = hot_path_owner(&String::from_utf8_lossy(&output.stdout), &hot_path.symbol)?;
+    if !profile.sampled_pids.contains(&pid) {
+        return None;
+    }
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    (maybe_canonicalize(&exe) == maybe_canonicalize(target_path)).then_some(pid)
+}
+
+fn hot_path_owner(samples: &str, symbol: &str) -> Option<i32> {
+    let mut owners = BTreeSet::new();
+    let mut periods = BTreeMap::<i32, u128>::new();
+    for line in samples.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(period), Some(_ip)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(period)) = (pid.parse::<i32>(), period.parse::<u64>()) else {
+            continue;
+        };
+        owners.insert(pid);
+        if fields.eq(symbol.split_whitespace()) {
+            *periods.entry(pid).or_default() += u128::from(period);
+        }
+    }
+    if owners.len() == 1 {
+        // Even when perf report resolved an offset that perf script did not,
+        // every sample for this comm and DSO belongs to the same process.
+        return owners.first().copied();
+    }
+    periods.into_iter().max_by_key(|&(_, period)| period).map(|(pid, _)| pid)
 }
 
 fn process_comm(pid: i32) -> Option<String> {
@@ -9839,6 +9882,15 @@ Stack trace of thread 222:\n\
             first,
             runaway_investigation_fingerprint(&target, &syscalls, &sequence, &busy_poll, &clusters)
         );
+    }
+
+    #[test]
+    fn selects_the_process_that_contributed_the_hot_samples() {
+        let samples = "101 9000 aa other_function\n404 50 bb hot symbol\n202 80 bc hot symbol\n404 40 bd hot symbol";
+        assert_eq!(super::hot_path_owner(samples, "hot symbol"), Some(404));
+        assert_eq!(super::hot_path_owner(samples, "unresolved offset"), None);
+        assert_eq!(super::hot_path_owner("404 10 ab [unknown]", "resolved"), Some(404));
+        assert_eq!(super::hot_path_owner("", "symbol"), None);
     }
 
     #[test]
