@@ -6072,14 +6072,15 @@ fn poll_timing(lines: &[String]) -> PollTiming {
     let poll_line = POLL_LINE.get_or_init(|| {
         Regex::new(concat!(
             r"^(?:(?:\[pid\s+(\d+)\]|(\d+))\s+)?",
-            r"(\d{2}:\d{2}:\d{2}\.\d+)\s+(?:<\.\.\. )?",
+            r"(\d{2}:\d{2}:\d{2}\.\d+)\s+(<\.\.\. )?",
             r"(?:poll|ppoll|epoll_wait|epoll_pwait|epoll_pwait2|select|pselect6)",
-            r"(?:\(| resumed>).* = .* <(\d+\.\d+)>$",
+            r"(?:\(| resumed>).*?(?:<unfinished \.\.\.>| = .* <(\d+\.\d+)>)$",
         ))
         .expect("valid timed poll regex")
     });
     let mut timing = PollTiming::default();
     let mut previous = HashMap::new();
+    let mut pending = HashMap::new();
     for line in lines {
         let Some(m) = poll_line.captures(line) else {
             continue;
@@ -6087,13 +6088,28 @@ fn poll_timing(lines: &[String]) -> PollTiming {
         let Ok(time) = chrono::NaiveTime::parse_from_str(&m[3], "%H:%M:%S%.f") else {
             continue;
         };
-        let Ok(seconds) = m[4].parse::<f64>() else {
+        let thread = m.get(1).or_else(|| m.get(2)).map(|v| v.as_str());
+        let Some(elapsed) = m.get(5) else {
+            pending.insert(thread, time);
+            continue;
+        };
+        let Ok(seconds) = elapsed.as_str().parse::<f64>() else {
             continue;
         };
         let wait_us = (seconds * 1_000_000.0).round() as u64;
-        let thread = m.get(1).or_else(|| m.get(2)).map(|v| v.as_str());
         timing.completed_calls += 1;
         timing.longest_wait_us = timing.longest_wait_us.max(wait_us);
+
+        let entry = pending.remove(&thread);
+        let time = if m.get(4).is_some() {
+            let Some(entry) = entry else {
+                previous.remove(&thread);
+                continue;
+            };
+            entry
+        } else {
+            time
+        };
 
         // Look for a burst of sub-millisecond calls issued within a millisecond
         // of one another. A quick call once per timer tick is ordinary polling.
@@ -10330,6 +10346,7 @@ Description: user-space parser utility for AppArmor
             "11 12:00:00.000010 poll([], 0, 0) = 0 (Timeout) <0.000009>",
             "12 12:00:00.000020 poll([], 0, 0) = 0 (Timeout) <0.000009>",
             "11 12:00:00.200030 poll([], 0, 0) = 0 (Timeout) <0.000009>",
+            "11 12:00:00.200042 poll([], 0, 0 <unfinished ...>",
             "[pid 11] 12:00:00.200050 <... poll resumed>) = 0 (Timeout) <0.000008>",
             "11 12:00:00.200070 poll([], 0, 0) = 0 (Timeout) <0.000009>",
         ].map(str::to_string);
@@ -10340,9 +10357,12 @@ Description: user-space parser utility for AppArmor
         assert_eq!(super::poll_timing(&lines).longest_fast_streak, 3);
         assert_eq!(classify(&lines), "unknown-userspace-loop");
 
-        let spinning: Vec<_> = (0..64)
+        let mut spinning: Vec<_> = (0..31)
             .map(|i| format!("11 12:00:01.{:06} poll([], 0, 0) = 0 (Timeout) <0.000009>", i * 100))
             .collect();
+        spinning.push("11 12:00:01.003100 poll([], 0, 0 <unfinished ...>".into());
+        spinning.push("12 12:00:01.003300 poll([], 0, 0) = 0 (Timeout) <0.000009>".into());
+        spinning.push("11 12:00:01.004050 <... poll resumed>) = 0 (Timeout) <0.000950>".into());
         assert_eq!(classify(&spinning), "busy-poll");
     }
 
