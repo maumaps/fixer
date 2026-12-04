@@ -15282,7 +15282,7 @@ fn investigation_public_issue_fields(item: &SharedOpportunity) -> Option<PublicI
             Some(PublicIssueFields {
                 title,
                 summary: format!(
-                    "{} shows a repeated `D`-state wait, likely blocked in {} via {}.",
+                    "{} was observed in `D` state. Wait classification: {}. Wait point: {}.",
                     target, classification, wait_point
                 ),
                 visible: is_publicly_visible(item),
@@ -25573,7 +25573,7 @@ mod tests {
             public.title,
             "Stuck D-state investigation for kworker+i915_flip at drm_atomic_helper_wait_for_flip_done"
         );
-        assert!(public.summary.contains("kworker+i915_flip"));
+        assert!(public.summary.contains("kworker+i915_flip was observed in `D` state"));
         assert!(!public.summary.contains("152s"));
         assert_eq!(inferred_public_source_package(&a).as_deref(), Some("linux"));
         let irq_thread = sample_stuck_process_investigation(

@@ -7914,7 +7914,7 @@ fn stuck_process_investigation_summary_line(
         .as_deref()
         .unwrap_or("an unknown wait point");
     format!(
-        "{} has {} process(es) stuck in `D` state for at least {}s, likely blocked in {} via {}.",
+        "{}: observed {} process(es) in `D` state. The sampled process was {}s old at capture. Wait classification: {}. Wait point: {}.",
         group.name,
         investigation.sampled_pid_count,
         investigation.runtime_seconds,
@@ -9422,6 +9422,9 @@ Kthread:\t0\n";
             comm: "kworker/u33:3+i915_flip".to_string(),
         };
 
+        let summary = super::stuck_process_investigation_summary_line(&a, &base_investigation);
+        assert!(summary.contains("observed 1 process(es) in `D` state"));
+        assert!(summary.contains("sampled process was 900s old at capture"));
         assert_eq!(
             stuck_process_source_fingerprint(&a),
             stuck_process_source_fingerprint(&b)
