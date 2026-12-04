@@ -4714,7 +4714,7 @@ fn maybe_record_runaway_investigation(
     let package_name = target.package_name.clone();
     let package_metadata = package_name
         .as_deref()
-        .and_then(resolve_installed_package_metadata_for_investigation);
+        .and_then(|name| package_metadata_for_pid(name, sampled_pid));
     let implicated_package_names = profile
         .hot_paths
         .iter()
@@ -4815,10 +4815,8 @@ fn maybe_record_runaway_investigation(
     details["poll_timing"] = json!(poll_timing);
     details["interpreter_process"] = json!(investigation.interpreter_process);
     details["native_executable_provenance"] = json!(investigation.native_executable_provenance);
-    if let Some(pkg) = target.package_name.as_deref() {
-        if let Some(version) = installed_version_for_package(pkg) {
-            details["installed_package_version"] = json!(version);
-        }
+    if let Some(version) = investigation.package_metadata.as_ref().and_then(|m| m.installed_version.as_ref()) {
+        details["installed_package_version"] = json!(version);
     }
     add_env_context(&mut details);
     let finding = FindingInput {
@@ -4889,7 +4887,7 @@ fn maybe_record_stuck_process_investigation(
     let package_metadata = group
         .package_name
         .as_deref()
-        .and_then(resolve_installed_package_metadata_for_investigation);
+        .and_then(|name| package_metadata_for_pid(name, group.sample_pid));
     let investigation = build_stuck_process_investigation_summary(
         group,
         &proc_snapshot,
@@ -4946,10 +4944,8 @@ fn maybe_record_stuck_process_investigation(
         "executable": investigation.executable,
         "raw_artifacts": investigation.raw_artifacts,
     });
-    if let Some(pkg) = group.package_name.as_deref() {
-        if let Some(version) = installed_version_for_package(pkg) {
-            details["installed_package_version"] = json!(version);
-        }
+    if let Some(version) = investigation.package_metadata.as_ref().and_then(|m| m.installed_version.as_ref()) {
+        details["installed_package_version"] = json!(version);
     }
     add_env_context(&mut details);
     let finding = FindingInput {
@@ -5214,7 +5210,7 @@ fn maybe_capture_desktop_graphics_stall_profile(
         event
             .package_name
             .as_deref()
-            .and_then(resolve_installed_package_metadata_for_investigation),
+            .and_then(|name| package_metadata_for_pid(name, sampled_pid)),
         include_richer_evidence,
         config,
     );
@@ -6529,6 +6525,49 @@ fn collect_storage_wait_signals(
             signals.insert(signal.to_string());
         }
     }
+}
+
+fn package_metadata_for_pid(name: &str, pid: i32) -> Option<RunawayPackageMetadata> {
+    use std::os::unix::fs::MetadataExt;
+
+    let status = PathBuf::from(format!("/proc/{pid}/root/var/lib/dpkg/status"));
+    let target = fs::metadata(&status).ok()?;
+    if fs::metadata("/var/lib/dpkg/status")
+        .is_ok_and(|host| host.dev() == target.dev() && host.ino() == target.ino())
+    {
+        return resolve_installed_package_metadata_for_investigation(name);
+    }
+    package_metadata_from_status(name, &fs::read_to_string(status).ok()?)
+}
+
+fn package_metadata_from_status(name: &str, status: &str) -> Option<RunawayPackageMetadata> {
+    let (package, arch) = name.split_once(':').map_or((name, None), |(p, a)| (p, Some(a)));
+    let mut records = status.split("\n\n").filter_map(|stanza| {
+        let first = stanza.lines().next()?;
+        // Package is normally first in dpkg's status file.
+        if first.starts_with("Package: ") && first.strip_prefix("Package: ") != Some(package) {
+            return None;
+        }
+        let fields = stanza.lines().filter(|l| !l.starts_with(char::is_whitespace))
+            .filter_map(|l| l.split_once(':')).map(|(k, v)| (k, v.trim()));
+        let field = |key: &str| fields.clone().find(|(k, _)| *k == key).map(|(_, v)| v);
+        if field("Package") != Some(package)
+            || field("Status")?.split_whitespace().last() != Some("installed")
+            || arch.is_some_and(|a| field("Architecture") != Some(a))
+        {
+            return None;
+        }
+        Some(RunawayPackageMetadata {
+            package_name: name.to_string(),
+            source_package: Some(field("Source").and_then(|s| s.split_whitespace().next()).unwrap_or(package).to_owned()),
+            installed_version: Some(field("Version")?.to_string()),
+            candidate_version: None,
+            homepage: field("Homepage").map(str::to_owned),
+            report_url: None,
+        })
+    });
+    let record = records.next()?;
+    records.next().is_none().then_some(record)
 }
 
 fn resolve_installed_package_metadata_for_investigation(
@@ -9970,6 +10009,20 @@ Stack trace of thread 222:\n\
         assert_eq!(super::hot_path_owner(samples, "unresolved offset"), None);
         assert_eq!(super::hot_path_owner("404 10 ab [unknown]", "resolved"), Some(404));
         assert_eq!(super::hot_path_owner("", "symbol"), None);
+    }
+
+    #[test]
+    fn uses_installed_metadata_from_the_sampled_package_database() {
+        let one = "Package: xsltproc\nStatus: hold ok installed\nArchitecture: amd64\nSource: libxslt (1.1.34)\nVersion: 1.1.34-1";
+        let two = one.replace("amd64", "arm64");
+        let both = format!("{one}\n\n{two}");
+        let metadata = super::package_metadata_from_status("xsltproc:amd64", &both).unwrap();
+        assert_eq!(metadata.source_package.as_deref(), Some("libxslt"));
+        assert_eq!(metadata.installed_version.as_deref(), Some("1.1.34-1"));
+        assert!(metadata.candidate_version.is_none());
+        assert!(super::package_metadata_from_status("xsltproc", &both).is_none());
+        assert!(super::package_metadata_from_status("xsltproc", &one.replace("ok installed", "ok config-files")).is_none());
+        assert!(super::package_metadata_from_status("unrelated", one).is_none());
     }
 
     #[test]
