@@ -13474,7 +13474,7 @@ fn public_patch_harvest_blockers(
         if !(paths.is_empty() && changed_files.is_empty())
             && !changed_files.iter().chain(&paths).any(|file| {
                 response_metadata.git_add_paths.iter().any(|declared| {
-                    Path::new(file).starts_with(declared.strip_prefix("./").unwrap_or(declared))
+                    declared == "." || Path::new(file).starts_with(declared.strip_prefix("./").unwrap_or(declared))
                 })
             })
         {
@@ -14074,9 +14074,8 @@ fn extract_public_diff_path(header_line: &str) -> String {
 }
 
 fn normalize_public_diff_path(path: &str) -> String {
-    path.trim()
-        .trim_start_matches("a/")
-        .trim_start_matches("b/")
+    let path = path.trim();
+    path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).unwrap_or(path)
         .trim_start_matches("./")
         .to_string()
 }
@@ -14086,11 +14085,11 @@ fn is_generated_public_diff_path(path: &str) -> bool {
     if trimmed.is_empty() || trimmed == "/dev/null" {
         return false;
     }
-    let normalized = normalize_public_diff_path(trimmed);
+    let normalized = trimmed.trim_start_matches("./");
     if normalized == ".codex" || normalized.starts_with(".codex/") {
         return true;
     }
-    let basename = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    let basename = normalized.rsplit('/').next().unwrap_or(normalized);
     normalized.contains("/.deps/")
         || normalized.starts_with(".deps/")
         || normalized.contains("/.libs/")
@@ -22329,6 +22328,20 @@ mod tests {
         assert!(patch.harvest_blockers.is_empty());
         assert!(patch.harvest_next_actions.is_empty());
 
+        let deletion = "diff --git a/b/file.c b/b/file.c\n--- a/b/file.c\n+++ /dev/null\n";
+        assert_eq!(super::public_diff_changed_paths(deletion), vec!["b/file.c"]);
+        for directory in [".", "./"] {
+            let mut root_patch = source_patch.clone();
+            root_patch.details["published_session"]["response"] = json!(format!(
+                "Subject: Change file\n\n## Evidence Confidence\nreproduced\n\n## Git Add Paths\n{directory}\n"
+            ));
+            connection.execute(
+                "UPDATE issue_clusters SET best_patch_json = ?2 WHERE id = ?1",
+                rusqlite::params!["issue-1", serde_json::to_string(&root_patch).unwrap()],
+            ).unwrap();
+            let rows = test_runtime().block_on(load_public_patches(&db, 10)).unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(rows[0].harvest_status, "ready");
+        }
         let mut diagnosis = source_patch;
         diagnosis.details["published_session"]["response"] = json!(
             "Subject: Investigate polling\n\n## Evidence Confidence\ninferred\n\n## Git Add Paths\nThe retained diff contains unrelated changes.\n"
